@@ -25,17 +25,16 @@ use http_helpers::{observe_connection_within_deadline, read_request_lines, respo
 /// without an HTTP status (for example a connection or TLS failure), the underlying error must be
 /// kept as `source()` instead of being stringified, so callers can see the real cause.
 #[test]
-fn request_failure_without_status_preserves_error_source() {
+fn request_failure_without_status_preserves_error_source() -> gix_testtools::TestResult {
     // Bind then immediately drop a listener so the port reliably refuses connections: a failure
     // with no HTTP status, exercising the path that previously stringified the error.
     let addr = {
-        let server = std::net::TcpListener::bind("127.0.0.1:0").expect("can bind an ephemeral port");
-        server.local_addr().expect("listener has a local address")
+        let server = std::net::TcpListener::bind("127.0.0.1:0")?;
+        server.local_addr()?
     };
 
     let url = format!("http://{addr}/repo");
-    let mut client =
-        http::connect::<http::reqwest::Remote>(url.as_str().try_into().expect("the url is valid"), Protocol::V1, false);
+    let mut client = http::connect::<http::reqwest::Remote>(url.as_str().try_into()?, Protocol::V1, false);
 
     let error = client
         .handshake(Service::UploadPack, &[])
@@ -49,10 +48,11 @@ fn request_failure_without_status_preserves_error_source() {
         io_error.source().is_some(),
         "the underlying error must be preserved as source(), not stringified: {io_error:?}"
     );
+    Ok(())
 }
 
 #[test]
-fn redirects_are_not_followed_with_configure_request_hook() -> Result<(), Box<dyn Error + Send + Sync>> {
+fn redirects_are_not_followed_with_configure_request_hook() -> gix_testtools::TestResult {
     let redirected_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let redirected_addr = redirected_listener.local_addr()?;
     let redirect_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -105,16 +105,18 @@ fn redirects_are_not_followed_with_configure_request_hook() -> Result<(), Box<dy
     let redirected_was_contacted_within_deadline = redirected.join().expect("thread");
 
     assert!(result.is_err(), "redirects with a request hook should fail");
-    match result {
-        Ok(_) => unreachable!("handshake must fail"),
-        Err(err) => {
-            let err = format!("{err:?}");
-            assert!(
-                err.contains("refusing to follow redirect after request headers were configured"),
-                "error should indicate that it failed due to redirection, got {err}"
-            );
-        }
-    }
+    let err = result.err().expect("the redirect must be rejected");
+    insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&gix_error::TestError::from(err), &[
+        (&redirect_addr.to_string(), "127.0.0.1:<original-port>"),
+        (&redirected_addr.to_string(), "127.0.0.1:<redirect-port>"),
+    ]), "redirects are rejected after private request headers have been configured", @"
+    An IO error occurred when talking to the server
+
+    Caused by:
+        0: I/O error (Other)
+        1: error following redirect for url (http://127.0.0.1:<original-port>/repo/info/refs?service=git-upload-pack)
+        2: refusing to follow redirect after request headers were configured
+    ");
     assert!(
         original_get
             .iter()
@@ -129,7 +131,7 @@ fn redirects_are_not_followed_with_configure_request_hook() -> Result<(), Box<dy
 }
 
 #[test]
-fn relative_redirects_normalize_the_updated_base_url() -> Result<(), Box<dyn Error + Send + Sync>> {
+fn relative_redirects_normalize_the_updated_base_url() -> gix_testtools::TestResult {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     let port = addr.port();
@@ -190,7 +192,7 @@ fn relative_redirects_normalize_the_updated_base_url() -> Result<(), Box<dyn Err
 }
 
 #[test]
-fn cross_authority_redirects_are_not_followed_without_matching_tail() -> Result<(), Box<dyn Error + Send + Sync>> {
+fn cross_authority_redirects_are_not_followed_without_matching_tail() -> gix_testtools::TestResult {
     let redirected_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let redirected_addr = redirected_listener.local_addr()?;
     let redirect_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -233,16 +235,18 @@ fn cross_authority_redirects_are_not_followed_without_matching_tail() -> Result<
     let original_get = redirect.join().expect("thread");
     let redirected_was_contacted = redirected.join().expect("thread");
 
-    match result {
-        Ok(_) => unreachable!("tail-mismatched cross-authority redirects should fail"),
-        Err(err) => {
-            let err = format!("{err:?}");
-            assert!(
-                err.contains("not-the-request-tail"),
-                "error should indicate that it failed due to redirection, got {err}"
-            );
-        }
-    }
+    let err = result.err().expect("the redirect must be rejected");
+    insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&gix_error::TestError::from(err), &[
+        (&redirect_addr.to_string(), "127.0.0.1:<original-port>"),
+        (&redirected_addr.to_string(), "127.0.0.1:<redirect-port>"),
+    ]), "redirect rejection retains the mismatched request path", @r#"
+    An IO error occurred when talking to the server
+
+    Caused by:
+        0: I/O error (Other)
+        1: error following redirect for url (http://127.0.0.1:<original-port>/repo/info/refs?service=git-upload-pack)
+        2: redirect url "http://127.0.0.1:<redirect-port>/not-the-request-tail" does not end with expected request suffix "/info/refs?service=git-upload-pack"
+    "#);
     assert!(
         !original_get.is_empty(),
         "the original request should still be sent before the redirect is rejected"
