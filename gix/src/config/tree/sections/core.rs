@@ -71,8 +71,17 @@ impl Core {
         validate::RepositoryFormatVersion,
     );
     /// The `core.sharedRepository` key.
+    ///
+    /// On Unix, applies to repository data written during initialization and subsequent operations,
+    /// including objects, references, reflogs, configuration, and the index. Checked-out files keep
+    /// their ordinary umask-based permissions.
     pub const SHARED_REPOSITORY: SharedRepository =
         SharedRepository::new_with_validate("sharedRepository", &config::Tree::CORE, validate::SharedRepository);
+    /// The `core.sparseCheckout` key.
+    pub const SPARSE_CHECKOUT: keys::Boolean = keys::Boolean::new_boolean("sparseCheckout", &config::Tree::CORE);
+    /// The `core.sparseCheckoutCone` key.
+    pub const SPARSE_CHECKOUT_CONE: keys::Boolean =
+        keys::Boolean::new_boolean("sparseCheckoutCone", &config::Tree::CORE);
     /// The `core.symlinks` key.
     pub const SYMLINKS: keys::Boolean = keys::Boolean::new_boolean("symlinks", &config::Tree::CORE);
     /// The `core.trustCTime` key.
@@ -145,6 +154,8 @@ impl Section for Core {
             &Self::PRECOMPOSE_UNICODE,
             &Self::REPOSITORY_FORMAT_VERSION,
             &Self::SHARED_REPOSITORY,
+            &Self::SPARSE_CHECKOUT,
+            &Self::SPARSE_CHECKOUT_CONE,
             &Self::SYMLINKS,
             &Self::TRUST_C_TIME,
             &Self::WORKTREE,
@@ -207,42 +218,22 @@ mod filter {
     pub type CheckRoundTripEncoding = keys::Any<validate::CheckRoundTripEncoding>;
 
     mod check_round_trip_encoding {
-        use crate::{
-            Result,
-            bstr::ByteSlice,
-            config::tree::{Key, core::CheckRoundTripEncoding},
-        };
+        use crate::{Result, bstr::BString, config::tree::core::CheckRoundTripEncoding};
 
         impl CheckRoundTripEncoding {
-            /// Convert `value` into a list of encodings, which are either space or coma separated. Fail if an encoding is unknown.
-            /// If `None`, the default is returned.
-            pub fn try_into_encodings(
-                &'static self,
-                value: Option<impl gix_utils::AsBStr>,
-            ) -> Result<Vec<&'static gix_filter::encoding::Encoding>> {
+            /// Split `value` on commas or Git whitespace, preserving the original encoding names.
+            ///
+            /// If `None`, return Git's `SHIFT-JIS` default. Unknown names are accepted like in Git:
+            /// they do not enable conversion, but merely select matching attributes for round-trip checks.
+            pub fn try_into_encodings(&'static self, value: Option<impl gix_utils::AsBStr>) -> Result<Vec<BString>> {
                 Ok(match value {
-                    None => vec![gix_filter::encoding::SHIFT_JIS],
-                    Some(value) => {
-                        let value = value.as_bstr();
-                        let mut out = Vec::new();
-                        for encoding in value
-                            .as_bstr()
-                            .split(|b| *b == b',' || *b == b' ')
-                            .filter(|e| !e.trim().is_empty())
-                        {
-                            out.push(
-                                gix_filter::encoding::Encoding::for_label(encoding.trim()).ok_or_else(|| {
-                                    gix_error::message!(
-                                        "The encoding named '{}' seen in key '{}={value}' is unsupported",
-                                        encoding.as_bstr(),
-                                        self.logical_name()
-                                    )
-                                    .validation_error()
-                                })?,
-                            );
-                        }
-                        out
-                    }
+                    None => vec!["SHIFT-JIS".into()],
+                    Some(value) => value
+                        .as_bstr()
+                        .split(|b| *b == b',' || gix_utils::git_is_space(*b))
+                        .filter(|label| !label.is_empty())
+                        .map(BString::from)
+                        .collect(),
                 })
             }
         }
@@ -363,31 +354,35 @@ mod repository_format_version {
 
 mod shared_repository {
     use gix_error::ResultExt;
+    use gix_fs::SharedPermissions::{self, Everybody, Explicit, Group, Umask};
 
     use crate::{Result, bstr::ByteSlice, config, config::tree::core::SharedRepository};
 
     impl SharedRepository {
         /// Parse `value` as Git's `core.sharedRepository` permission policy.
         ///
-        /// `None` represents a bare key (without value) and is treated as boolean `true`, equivalent to `group`. The result uses Git's
-        /// compact encoding: `0` leaves permissions to the process umask, a positive mode ORs in permission bits after the
-        /// umask, and a negative mode replaces the permission bits.
-        pub fn try_into_shared_repository(&'static self, value: Option<impl gix_utils::AsBStr>) -> Result<i32> {
-            let Some(value) = value else { return Ok(0o660) };
+        /// `None` represents a bare key and is treated as boolean `true`, equivalent to `group`.
+        pub fn try_into_shared_repository(
+            &'static self,
+            value: Option<impl gix_utils::AsBStr>,
+        ) -> Result<SharedPermissions> {
+            let Some(value) = value else { return Ok(Group) };
             let value = value.as_bstr();
             match value.as_bytes() {
-                b"umask" => return Ok(0),
-                b"group" => return Ok(0o660),
-                b"all" | b"world" | b"everybody" => return Ok(0o664),
+                b"umask" => return Ok(Umask),
+                b"group" => return Ok(Group),
+                b"all" | b"world" | b"everybody" => return Ok(Everybody),
                 _ => {}
             }
 
-            if let Some(mode) = value.to_str().ok().and_then(|value| u32::from_str_radix(value, 8).ok()) {
+            if let Some(mode) = value.to_str().ok().and_then(|value| {
+                u32::from_str_radix(value.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']), 8).ok()
+            }) {
                 return match mode {
-                    0 => Ok(0),
-                    1 => Ok(0o660),
-                    2 => Ok(0o664),
-                    mode if mode & 0o600 == 0o600 => Ok(-((mode & 0o666) as i32)),
+                    0 => Ok(Umask),
+                    1 => Ok(Group),
+                    2 => Ok(Everybody),
+                    mode if mode & 0o600 == 0o600 => Ok(Explicit(mode & 0o666)),
                     _ => Err(
                         config::key::error_with_value(self, "Invalid configuration value", value).validation_error(),
                     ),
@@ -395,7 +390,7 @@ mod shared_repository {
             }
 
             gix_config::Boolean::try_from(value)
-                .map(|value| if value.0 { 0o660 } else { 0 })
+                .map(|value| if value.0 { Group } else { Umask })
                 .or_raise(|| config::key::error(self, "Invalid configuration value"))
         }
     }
@@ -499,7 +494,7 @@ mod check_stat {
 mod abbrev {
     use gix_error::ResultExt;
 
-    use crate::{Result, bstr::ByteSlice, config::tree::core::Abbrev};
+    use crate::{Result, config::tree::core::Abbrev};
 
     impl Abbrev {
         /// Convert the given `hex_len_str` into the amount of characters that a short hash should have.
@@ -510,35 +505,32 @@ mod abbrev {
             object_hash: gix_hash::Kind,
         ) -> Result<Option<usize>> {
             let hex_len_str = hex_len_str.as_bstr();
-            let max = object_hash.len_in_hex() as u8;
+            let max = object_hash.len_in_hex();
             let invalid = || {
                 gix_error::message!("Invalid value for 'core.abbrev' = '{hex_len_str}'. It must be between 4 and {max}")
                     .validation_error()
             };
-            if hex_len_str.trim().is_empty() {
+            if hex_len_str.eq_ignore_ascii_case(b"auto") {
+                return Ok(None);
+            }
+            if let Some(gix_config::Boolean(false)) = gix_config::Boolean::from_text(hex_len_str) {
+                return Ok(Some(max));
+            }
+
+            let value = gix_config::Integer::from_bytes::<usize>(hex_len_str).or_raise(invalid)?;
+            if !(4..=max).contains(&value) {
                 return Err(invalid());
             }
-            if hex_len_str.trim().eq_ignore_ascii_case(b"auto") {
-                Ok(None)
-            } else {
-                let value_bytes = hex_len_str.as_bstr();
-                if let Ok(false) = gix_config::Boolean::try_from(value_bytes).map(Into::into) {
-                    Ok(object_hash.len_in_hex().into())
-                } else {
-                    let value = gix_config::Integer::from_bytes::<usize>(value_bytes).or_raise(invalid)?;
-                    if value < 4 || value > object_hash.len_in_hex() {
-                        return Err(invalid());
-                    }
-                    Ok(Some(value))
-                }
-            }
+            Ok(Some(value))
         }
     }
 }
 
-mod validate {
+/// Validation for `core` configuration keys.
+pub mod validate {
     use crate::{Result, bstr::BStr, config::tree::keys};
 
+    /// Validate values for [`super::RepositoryFormatVersion`].
     #[derive(Clone, Copy)]
     pub struct RepositoryFormatVersion;
     impl keys::Validate for RepositoryFormatVersion {
@@ -549,6 +541,7 @@ mod validate {
         }
     }
 
+    /// Validate values for [`super::Disambiguate`].
     #[derive(Clone, Copy)]
     pub struct Disambiguate;
     impl keys::Validate for Disambiguate {
@@ -559,6 +552,7 @@ mod validate {
         }
     }
 
+    /// Validate values for [`super::LogAllRefUpdates`].
     #[derive(Clone, Copy)]
     pub struct LogAllRefUpdates;
     impl keys::Validate for LogAllRefUpdates {
@@ -569,6 +563,7 @@ mod validate {
         }
     }
 
+    /// Validate values for [`super::CheckStat`].
     #[derive(Clone, Copy)]
     pub struct CheckStat;
     impl keys::Validate for CheckStat {
@@ -578,6 +573,7 @@ mod validate {
         }
     }
 
+    /// Validate values for [`super::Abbrev`].
     #[derive(Clone, Copy)]
     pub struct Abbrev;
     impl keys::Validate for Abbrev {
@@ -591,6 +587,7 @@ mod validate {
         }
     }
 
+    /// Validate values for [`super::SharedRepository`].
     #[derive(Clone, Copy)]
     pub struct SharedRepository;
     impl keys::Validate for SharedRepository {
@@ -600,6 +597,7 @@ mod validate {
         }
     }
 
+    /// Validate values for [`super::SafeCrlf`].
     #[cfg(feature = "attributes")]
     #[derive(Clone, Copy)]
     pub struct SafeCrlf;
@@ -611,6 +609,7 @@ mod validate {
         }
     }
 
+    /// Validate values for [`super::AutoCrlf`].
     #[cfg(feature = "attributes")]
     #[derive(Clone, Copy)]
     pub struct AutoCrlf;
@@ -622,6 +621,7 @@ mod validate {
         }
     }
 
+    /// Validate values for [`super::Eol`].
     #[cfg(feature = "attributes")]
     #[derive(Clone, Copy)]
     pub struct Eol;
@@ -633,6 +633,7 @@ mod validate {
         }
     }
 
+    /// Validate values for [`super::CheckRoundTripEncoding`].
     #[cfg(feature = "attributes")]
     #[derive(Clone, Copy)]
     pub struct CheckRoundTripEncoding;

@@ -1,9 +1,5 @@
 use gix_error::Result;
-use std::{
-    ops::Deref,
-    sync::atomic::{AtomicBool, Ordering},
-    time::Instant,
-};
+use std::{ops::Deref, sync::atomic::Ordering, time::Instant};
 
 use gix_error::{Message, ResultExt};
 
@@ -86,7 +82,7 @@ pub mod integrity {
 }
 
 impl super::Store {
-    /// Check the integrity of all objects as per the given `options`.
+    /// Check the integrity of all objects as per the given `options`, enforcing this store's decode limits.
     ///
     /// Note that this will not force loading all indices or packs permanently, as we will only use the momentarily loaded disk state.
     /// This does, however, include all alternates.
@@ -95,7 +91,7 @@ impl super::Store {
     pub fn verify_integrity<C, F>(
         &self,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
         options: integrity::Options<F>,
     ) -> Result<integrity::Outcome>
     where
@@ -104,15 +100,16 @@ impl super::Store {
     {
         let changed = || gix_error::message("The object database changed during verification").retryable_error();
         let _span = gix_trace::coarse!("gix_odb:Store::verify_integrity()");
-        let mut index = self.index.load();
-        if !index.is_initialized() {
+        let mut catalog = self.catalog.load_full();
+        if !catalog.index.is_initialized() {
             self.consolidate_with_disk_state(true, false, self.loose_compression)?;
-            index = self.index.load();
+            catalog = self.catalog.load_full();
             assert!(
-                index.is_initialized(),
+                catalog.index.is_initialized(),
                 "BUG: after consolidating successfully, we have an initialized index"
             );
         }
+        let index = &catalog.index;
 
         progress.init(
             Some(index.slot_indices.len()),
@@ -127,12 +124,14 @@ impl super::Store {
             )
         };
         gix_trace::detail!("verify indices").into_scope(|| {
+            let slots = &catalog.slots;
             for slot_index in &index.slot_indices {
-                let slot = &self.files[*slot_index];
-                if slot.generation.load(Ordering::SeqCst) != index.generation {
+                let slot = &slots[*slot_index];
+                // Pin the bundle before checking whether the slot was reused.
+                let files = slot.files.load();
+                if slot.generation.load(Ordering::SeqCst) > index.generation {
                     return Err(changed());
                 }
-                let files = slot.files.load();
                 let files = Option::as_ref(&files).ok_or_else(changed)?;
 
                 let start = Instant::now();
@@ -159,7 +158,7 @@ impl super::Store {
                                         Message::new("Could not open pack for verification")
                                             .with("path", bundle.data.path())
                                     })?
-                                    .with_alloc_limit_bytes(self.alloc_limit_bytes);
+                                    .with_decode_limits(self.decode_limits);
                                 &pack
                             }
                         };
@@ -192,11 +191,10 @@ impl super::Store {
                         let index = match bundle.multi_index.loaded() {
                             Some(index) => index.deref(),
                             None => {
-                                index = pack::multi_index::File::at(bundle.multi_index.path(), self.alloc_limit_bytes)
-                                    .or_raise(|| {
-                                        Message::new("Could not open multi-pack index for verification")
-                                            .with("path", bundle.multi_index.path())
-                                    })?;
+                                index = pack::multi_index::File::at(bundle.multi_index.path()).or_raise(|| {
+                                    Message::new("Could not open multi-pack index for verification")
+                                        .with("path", bundle.multi_index.path())
+                                })?;
                                 &index
                             }
                         };
@@ -205,7 +203,14 @@ impl super::Store {
                             integrity::ProgressId::VerifyMultiIndex(Default::default()).into(),
                         );
                         let outcome = index
-                            .verify_integrity(&mut child_progress, should_interrupt, options.clone())
+                            .verify_integrity(
+                                &mut child_progress,
+                                should_interrupt,
+                                pack::multi_index::verify::integrity::Options {
+                                    pack: options.clone(),
+                                    decode_limits: self.decode_limits,
+                                },
+                            )
                             .or_raise(|| {
                                 Message::new("Could not verify multi-pack index").with("path", index.path())
                             })?;

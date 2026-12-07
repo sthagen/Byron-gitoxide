@@ -1,12 +1,18 @@
 //! A crate with file-system specific utilities.
 //!
-//! File-opening helpers such as [`open_read_only_no_follow()`] and Unicode-aware [`read_dir()`]
-//! are available without enabling any features. The read helper returns [`FileOrSymlink`] so callers
-//! can choose whether to skip or reject symlinks without platform-specific handling.
+//! The stable API covers directory creation and cleanup, permission handling, and clearing Windows read-only attributes:
+//! [`dir::create::Retries`], [`dir::create::all()`], [`dir::remove::empty_upward_until_boundary()`],
+//! [`SharedPermissions`], [`set_shared_repository_permissions()`], and [`clear_readonly_attribute()`].
+//!
+//! The parallel `0.x` releases include experimental APIs and may break in minor releases.
+//! The `serde` and `walkdir` features are available in those releases.
 //!
 //! ## Examples
 //!
+//! In a `0.x` release, delegate side effects as a stack's current path changes:
+//!
 //! ```
+//! # #[cfg(feature = "unstable")]
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use std::path::{Path, PathBuf};
 //!
@@ -57,6 +63,8 @@
 //! assert_eq!(recorder.paths, vec![PathBuf::from("src"), PathBuf::from("src/lib.rs")]);
 //! assert_eq!(gix_fs::current_dir(capabilities.precompose_unicode)?, std::env::current_dir()?);
 //! # Ok(()) }
+//! # #[cfg(not(feature = "unstable"))]
+//! # fn main() {}
 //! ```
 //!
 //! ## Feature Flags
@@ -71,6 +79,7 @@
 use std::path::PathBuf;
 
 /// Common knowledge about the worktree that is needed across most interactions with the work tree
+#[gix_macros::unstable(since = "2023-04-16")]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(PartialEq, Eq, Debug, Hash, Ord, PartialOrd, Clone, Copy)]
 pub struct Capabilities {
@@ -96,28 +105,57 @@ pub struct Capabilities {
     /// out as files which contain the link as text.
     pub symlink: bool,
 }
+#[cfg_attr(not(feature = "unstable"), allow(dead_code))]
 mod capabilities;
 
+#[cfg_attr(not(feature = "unstable"), allow(dead_code))]
 mod file;
+pub use file::clear_readonly_attribute;
+// Rustdoc duplicates notes on grouped re-exports, so document instability on the definitions.
+#[cfg(feature = "unstable")]
 pub use file::{FileOrSymlink, open_options_no_follow, open_read_only_no_follow};
+#[cfg(not(feature = "unstable"))]
+#[allow(unused_imports)]
+pub(crate) use file::{FileOrSymlink, open_options_no_follow, open_read_only_no_follow};
 
+#[cfg_attr(not(feature = "unstable"), allow(dead_code))]
 mod snapshot;
-pub use snapshot::{FileSnapshot, SharedFileSnapshot, SharedFileSnapshotMut};
+#[cfg(feature = "unstable")]
+pub use snapshot::{FileSnapshot, FileStamp, SharedFileSnapshot, SharedFileSnapshotMut, Symlinks};
+#[cfg(not(feature = "unstable"))]
+#[allow(unused_imports)]
+pub(crate) use snapshot::{FileSnapshot, SharedFileSnapshot, SharedFileSnapshotMut};
 
+// Inline module bodies keep attribute-macro inputs compatible with Rust 1.88.
 ///
-pub mod symlink;
+#[gix_macros::unstable(since = "2023-04-13")]
+pub mod symlink {
+    include!("symlink.rs");
+}
 
-mod precompose;
+/// Generic directory-entry and traversal wrappers with optional Unicode precomposition.
+#[gix_macros::unstable(since = "2026-09-30")]
+pub mod precompose {
+    include!("precompose.rs");
+}
 
 /// Directory entries with optional Unicode precomposition.
-pub mod read_dir;
+#[gix_macros::unstable(since = "2024-01-17")]
+pub mod read_dir {
+    include!("read_dir.rs");
+}
+#[gix_macros::unstable(since = "2024-01-17")]
 pub use read_dir::function::read_dir;
 
 /// Recursive directory traversal with optional Unicode precomposition and Git-style sorting.
 #[cfg(feature = "walkdir")]
-pub mod walkdir;
+#[gix_macros::unstable(since = "2026-09-30")]
+pub mod walkdir {
+    include!("walkdir.rs");
+}
 #[cfg(feature = "walkdir")]
-pub use walkdir::{WalkDir, walkdir_new, walkdir_sorted_new};
+#[gix_macros::unstable(since = "2026-10-29")]
+pub use crate::walkdir::{WalkDir, walkdir_new, walkdir_sorted_new};
 
 ///
 pub mod dir;
@@ -129,6 +167,7 @@ pub mod dir;
 /// Keeping it `false` will not alter the output.
 ///
 /// Note that `precompose_unicode` most be set using the `core.precomposeUnicode` git configuration.
+#[gix_macros::unstable(since = "2024-01-09")]
 pub fn current_dir(precompose_unicode: bool) -> std::io::Result<PathBuf> {
     let cwd = std::env::current_dir()?;
     Ok(if precompose_unicode {
@@ -138,50 +177,53 @@ pub fn current_dir(precompose_unicode: bool) -> std::io::Result<PathBuf> {
     })
 }
 
+// Keep permission types interchangeable across both published versions.
+#[cfg(reexport_stable_types)]
+pub use smart_release_stable::SharedPermissions;
+
+/// Git's `core.sharedRepository` policy for permissions on newly created repository data.
+#[cfg(not(reexport_stable_types))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SharedPermissions {
+    /// Keep permissions as set by the process umask.
+    #[default]
+    Umask,
+    /// Add owner and group read and write permissions (`0o660`).
+    Group,
+    /// Add owner and group read and write permissions, plus read permission for others (`0o664`).
+    Everybody,
+    /// Replace the nine Unix permission bits with the low nine bits of this mode.
+    Explicit(u32),
+}
+
 /// Adjust `permissions` according to Git's shared-repository permission policy.
 ///
-/// `permissions` should normally be the permissions of a newly created entry, read back after the operating system has
-/// applied the process umask. Apply this function before the file is made visible at its final path. Existing permission
-/// bits not governed by the policy are preserved.
-/// Read-only files stay read-only, and executable files gain execute bits wherever the policy grants read access.
-/// Directory permissions must retain the file-type bits returned by metadata: directories gain search permissions
-/// alongside read permissions, and setgid where the platform needs it to inherit the parent directory's group.
-///
-/// `shared_repository_permissions` uses Git's compact signed encoding and usually comes from parsing the effective
-/// `core.sharedRepository` configuration value:
-///
-/// - `0` leaves the permissions produced by the umask unchanged. An absent key, `umask`, boolean `false`, and legacy
-///   value `0` produce this.
-/// - A positive mode is ORed into the post-umask mode. A bare key, `group`, boolean `true`, and legacy value `1` usually
-///   produce `0o660`; `all`, `world`, `everybody`, and legacy value `2` usually produce `0o664`.
-/// - A negative mode replaces the low nine Unix permission bits with its absolute value. Git-compatible parsers use this
-///   for explicit octal configuration such as `0640`, represented here as `-0o640`, so it can remove bits allowed by the
-///   umask instead of merely adding bits.
-///
-/// Callers must pass the parsed encoding, not an explicit octal configuration value directly. On non-Unix platforms the
-/// shared-repository mode has no portable representation in [`std::fs::Permissions`], so this function returns
-/// `permissions` unchanged.
+/// See [`set_shared_repository_permissions()`] for platform-specific behavior.
+/// Keep directory file-type bits in `permissions` so search access and setgid can be applied correctly.
+#[gix_macros::unstable(since = "2026-09-01")]
 pub fn adjust_shared_repository_permissions(
     permissions: std::fs::Permissions,
-    shared_repository_permissions: i32,
+    shared_repository_permissions: SharedPermissions,
 ) -> std::fs::Permissions {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if shared_repository_permissions == 0 {
-            return permissions;
-        }
+        let mut tweak = match shared_repository_permissions {
+            SharedPermissions::Umask => return permissions,
+            SharedPermissions::Group => 0o660,
+            SharedPermissions::Everybody => 0o664,
+            SharedPermissions::Explicit(mode) => mode & 0o777,
+        };
         let mut permissions = permissions;
         let mode = permissions.mode();
         // Follow Git's calc_shared_perm() in path.c.
-        let mut tweak = shared_repository_permissions.unsigned_abs();
         if mode & 0o200 == 0 {
             tweak &= !0o222;
         }
         if mode & 0o100 != 0 {
             tweak |= (tweak & 0o444) >> 2;
         }
-        let mut adjusted = if shared_repository_permissions < 0 {
+        let mut adjusted = if matches!(shared_repository_permissions, SharedPermissions::Explicit(_)) {
             (mode & !0o777) | tweak
         } else {
             mode | tweak
@@ -206,14 +248,18 @@ pub fn adjust_shared_repository_permissions(
 
 /// Apply the parsed Git sharing policy to an existing entry at `path`, following symbolic links.
 ///
-/// See [`adjust_shared_repository_permissions()`] for the policy encoding and directory handling.
-/// No metadata is read or written for the default policy (`0`) or on non-Unix platforms.
+/// Apply this to a newly created entry after the operating system has applied the process umask, before making
+/// the entry visible at its final path. Permission bits not governed by the policy are preserved.
+/// Read-only files stay read-only, and executable files gain execute bits wherever the policy grants read access.
+/// Directories gain search permissions alongside read permissions and setgid where needed to inherit the parent group.
+///
+/// No metadata is read or written for [`SharedPermissions::Umask`] or on non-Unix platforms.
 pub fn set_shared_repository_permissions(
     path: &std::path::Path,
-    shared_repository_permissions: i32,
+    shared_repository_permissions: SharedPermissions,
 ) -> std::io::Result<()> {
     #[cfg(unix)]
-    if shared_repository_permissions != 0 {
+    if shared_repository_permissions != SharedPermissions::Umask {
         let current = std::fs::metadata(path)?.permissions();
         let adjusted = adjust_shared_repository_permissions(current.clone(), shared_repository_permissions);
         if current != adjusted {
@@ -226,28 +272,41 @@ pub fn set_shared_repository_permissions(
 }
 
 /// A stack of path components with the delegation of side-effects as the currently set path changes, component by component.
+///
+/// Use this type for related normalized paths, such as `src/lib.rs` followed by `src/main.rs`, when a
+/// [`stack::Delegate`] should maintain directory state or perform side effects. Shared leading directories
+/// are cached; filesystem checks, including symlink rejection, are the delegate's responsibility.
+/// For one-shot containment and symlink validation, use [`symlink::validate_relative_path()`] instead.
+/// It also accepts nonescaping parent components, such as `modules/../lib`, which this type rejects.
+#[gix_macros::unstable(since = "2023-04-16")]
 #[derive(Clone)]
 pub struct Stack {
     /// The prefix/root for all paths we handle.
     root: PathBuf,
-    /// the most recent known cached that we know is valid.
+    /// The path currently represented by the stack, including `root`.
     current: PathBuf,
-    /// The relative portion of `valid` that was added previously.
+    /// The portion of `current` relative to `root`.
     current_relative: PathBuf,
-    /// The amount of path components of 'current' beyond the roots components.
+    /// The number of components in `current_relative`.
     valid_components: usize,
-    /// Whether `current` has active delegate directory state, rather than being a terminal entry.
-    current_is_directory: bool,
+    /// Whether `current` has active delegate directory state.
+    /// Terminal relative entries leave this `false`, even if they are directories.
+    ///
+    /// A new stack starts at `root` with this flag `false`. It becomes `true` once
+    /// [`stack::Delegate::push_directory()`] succeeds for the root, before any relative components are pushed.
+    current_has_directory_state: bool,
 }
 
 #[cfg(unix)]
 /// Returns whether a file has the executable permission set.
+#[gix_macros::unstable(since = "2023-07-20")]
 pub fn is_executable(metadata: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     (metadata.mode() & 0o111) != 0
 }
 
 /// Classifiers for IO-errors.
+#[gix_macros::unstable(since = "2024-12-22")]
 pub mod io_err {
     use std::io::ErrorKind;
 
@@ -259,9 +318,13 @@ pub mod io_err {
 
 #[cfg(not(unix))]
 /// Returns whether a file has the executable permission set.
+#[gix_macros::unstable(since = "2023-07-20")]
 pub fn is_executable(_metadata: &std::fs::Metadata) -> bool {
     false
 }
 
 ///
-pub mod stack;
+#[gix_macros::unstable(since = "2023-04-16")]
+pub mod stack {
+    include!("stack.rs");
+}

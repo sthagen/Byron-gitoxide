@@ -14,6 +14,15 @@ pub(crate) fn interpolate_context<'a>(
     }
 }
 
+pub(crate) fn interpolate_path(
+    path: gix_config::Path,
+    environment: crate::open::permissions::Environment,
+) -> Result<std::path::PathBuf> {
+    let install_dir = crate::path::install_dir().ok();
+    let home = super::access::home_dir(environment);
+    path.interpolate(interpolate_context(install_dir.as_deref(), home.as_deref()))
+}
+
 pub(crate) fn base_options(lossy: bool, lenient: bool) -> gix_config::file::init::Options<'static> {
     gix_config::file::init::Options {
         lossy,
@@ -70,10 +79,11 @@ pub(crate) fn query_refupdates(
 pub(crate) fn query_refs_namespace(
     config: &gix_config::File,
     lenient_config: bool,
+    mut filter_config_section: fn(&gix_config::file::Metadata) -> bool,
 ) -> Result<Option<gix_ref::Namespace>> {
     let key = "gitoxide.core.refsNamespace";
     config
-        .string(key)
+        .string_filter(key, &mut filter_config_section)
         .map(|ns| gitoxide::Core::REFS_NAMESPACE.try_into_refs_namespace(ns))
         .transpose()
         .with_leniency(lenient_config)
@@ -90,16 +100,36 @@ pub(crate) fn reflog_or_default(
     })
 }
 
-pub(crate) type ObjectCaches = (Option<usize>, Option<usize>, usize, Option<usize>);
+pub(crate) type ObjectCaches = (Option<usize>, Option<usize>, usize);
 
-/// Return `(static_pack_cache_limit, pack_cache_bytes, object_cache_bytes, alloc_limit_bytes)` as parsed from gix-config.
+pub(crate) fn parse_object_refresh_mode(
+    config: &gix_config::File,
+    lenient: bool,
+    filter_config_section: fn(&gix_config::file::Metadata) -> bool,
+) -> Result<gix_odb::store::RefreshMode> {
+    use config::tree::Key;
+
+    let key = &gitoxide::Objects::REFRESH_AFTER;
+    let refresh_after = match key
+        .try_into_duration(config.integer_filter(*key, filter_config_section))
+        .with_leniency(lenient)?
+    {
+        Some(duration) => duration,
+        None => key
+            .try_into_duration(gix_config::Integer::from_bytes(key.default_value_or_panic()).map(Some))?
+            .expect("an explicit default yields a duration"),
+    };
+    Ok(gix_odb::store::RefreshMode::AfterDuration(refresh_after))
+}
+
+/// Return `(static_pack_cache_limit, pack_cache_bytes, object_cache_bytes)` as parsed from gix-config.
 pub(crate) fn parse_object_caches(
     config: &gix_config::File,
     lenient: bool,
     mut filter_config_section: fn(&gix_config::file::Metadata) -> bool,
 ) -> Result<ObjectCaches> {
     let static_pack_cache_limit = gitoxide::Core::DEFAULT_PACK_CACHE_MEMORY_LIMIT
-        .try_into_usize(config.integer_filter("gitoxide.core.deltaBaseCacheLimit", &mut filter_config_section))
+        .try_into_usize(config.integer_filter("gitoxide.core.defaultPackCacheMemoryLimit", &mut filter_config_section))
         .with_leniency(lenient)?;
     let pack_cache_bytes = Core::DELTA_BASE_CACHE_LIMIT
         .try_into_usize(config.integer_filter("core.deltaBaseCacheLimit", &mut filter_config_section))
@@ -108,15 +138,7 @@ pub(crate) fn parse_object_caches(
         .try_into_usize(config.integer_filter("gitoxide.objects.cacheLimit", &mut filter_config_section))
         .with_leniency(lenient)?
         .unwrap_or_default();
-    let alloc_limit_bytes = gitoxide::Objects::ALLOC_LIMIT
-        .try_into_usize(config.integer_filter("gitoxide.objects.allocLimit", &mut filter_config_section))
-        .with_leniency(lenient)?;
-    Ok((
-        static_pack_cache_limit,
-        pack_cache_bytes,
-        object_cache_bytes,
-        alloc_limit_bytes,
-    ))
+    Ok((static_pack_cache_limit, pack_cache_bytes, object_cache_bytes))
 }
 
 pub(crate) fn parse_core_abbrev(config: &gix_config::File, object_hash: gix_hash::Kind) -> Result<Option<usize>> {

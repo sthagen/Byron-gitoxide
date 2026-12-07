@@ -1,6 +1,6 @@
 const SHA1_SIZE: usize = gix_hash::Kind::Sha1.len_in_bytes();
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gix_object::{self as object};
 use gix_odb::pack;
@@ -15,6 +15,40 @@ fn memory_backed_index(at: &str) -> gix_pack::index::File<&'static [u8]> {
 }
 
 mod fuzzed;
+
+#[test]
+fn lookup_and_iteration_agree_with_git_generated_large_offsets() -> gix_testtools::TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only_with_args("make_large_offset_index.sh", [SMALL_PACK])?;
+    let large_offsets = fixture.join("large-offsets.idx");
+    let small = fixture_path(SMALL_PACK_INDEX);
+    let expected = gix_pack::index::File::at(&small, gix_hash::Kind::Sha1)?;
+    assert_eq!(
+        large_offsets.metadata()?.len(),
+        small.metadata()?.len() + 8 * u64::from(expected.num_objects() - 1),
+        "Git encoded all but the first offset in the 64-bit table"
+    );
+    let index = gix_pack::index::File::at(&large_offsets, gix_hash::Kind::Sha1)?;
+    assert_eq!(
+        index.num_objects(),
+        expected.num_objects(),
+        "same objects in both indices"
+    );
+    for (actual, expected) in index.iter().zip(expected.iter()) {
+        let expected = expected?;
+        assert_eq!(actual?, expected, "large and small encodings resolve to the same entry");
+        let entry_index = index.lookup(expected.oid).expect("object is in both indices");
+        assert_eq!(index.pack_offset_at_index(entry_index)?, expected.pack_offset);
+    }
+    assert_eq!(index.sorted_offsets()?, expected.sorted_offsets()?);
+    assert!(
+        index
+            .pack_offset_at_index(index.num_objects())
+            .expect_err("entry past the end")
+            .is_validation(),
+        "an out-of-bounds entry index is a caller error"
+    );
+    Ok(())
+}
 
 #[test]
 fn unsupported_version_is_classified() -> gix_testtools::TestResult {
@@ -53,10 +87,11 @@ mod version {
                 );
             }
             for (entry_index, entry) in file.iter().enumerate() {
+                let entry = entry?;
                 for mut candidates in [None, Some(0..0)] {
                     let index = file.lookup(entry.oid).expect("id present");
                     assert_eq!(entry.oid.as_ref(), file.oid_at_index(index));
-                    assert_eq!(entry.pack_offset, file.pack_offset_at_index(index));
+                    assert_eq!(entry.pack_offset, file.pack_offset_at_index(index)?);
                     assert_eq!(entry.crc32, file.crc32_at_index(index));
 
                     let hex_len = (entry_index % object_hash.len_in_hex()).max(7);
@@ -106,10 +141,11 @@ mod version {
                 }
             }
             for (entry_index, entry) in file.iter().enumerate() {
+                let entry = entry?;
                 for mut candidates in [None, Some(0..0)] {
                     let index = file.lookup(entry.oid).expect("id present");
                     assert_eq!(entry.oid.as_ref(), file.oid_at_index(index));
-                    assert_eq!(entry.pack_offset, file.pack_offset_at_index(index));
+                    assert_eq!(entry.pack_offset, file.pack_offset_at_index(index)?);
                     assert_eq!(entry.crc32, file.crc32_at_index(index), "{index} {entry:?}");
 
                     let hex_len = (entry_index % object_hash.len_in_hex()).max(7);
@@ -127,18 +163,36 @@ mod version {
             }
             Ok(())
         }
+
+        #[test]
+        fn lookup_prefix_longer_than_index_hash() -> gix_testtools::TestResult {
+            let file = index::File::at(fixture_path(INDEX_V2), gix_hash::Kind::Sha1)?;
+            let prefix = gix_hash::Prefix::from_hex(&format!("{}0", file.oid_at_index(0)))?;
+            let mut candidates = 1..2;
+            assert_eq!(
+                file.lookup_prefix(prefix, Some(&mut candidates)),
+                None,
+                "a prefix longer than a SHA-1 object ID cannot match, even if it starts with that ID"
+            );
+            assert_eq!(
+                candidates,
+                0..0,
+                "a lookup with no match clears the supplied candidate range"
+            );
+            Ok(())
+        }
     }
 
     #[cfg(feature = "parallel")]
     mod any {
         use crate::Result;
-        use std::{fs, io, sync::atomic::AtomicBool};
+        use std::{fs, io};
 
         use gix_odb::pack;
         use gix_pack::{data::input, index};
         use gix_utils::progress;
 
-        use crate::{INDEX_V2, SMALL_PACK, V2_PACKS_AND_INDICES, fixture_path};
+        use crate::{INDEX_V2, V2_PACKS_AND_INDICES, fixture_path};
 
         fn slice_map(entry: gix_pack::data::EntryRange, map: &memmap2::Mmap) -> Option<&[u8]> {
             map.get(entry.start as usize..entry.end as usize)
@@ -174,12 +228,17 @@ mod version {
                     None,
                     &mut progress::Discard,
                     &mut actual,
-                    &AtomicBool::new(false),
+                    &|| false,
                     gix_hash::Kind::Sha1,
-                    None,
                     pack_version,
+                    Default::default(),
                 )?;
 
+                assert_eq!(
+                    outcome.pack_size,
+                    fs::metadata(fixture_path(data_path))?.len(),
+                    "the pack size includes the header and trailer"
+                );
                 let expected = fs::read(fixture_path(index_path))?;
                 let end_of_header = 4 * 2;
                 assert_eq!(&actual[..end_of_header], &expected[..end_of_header], "header");
@@ -245,40 +304,6 @@ mod version {
         }
 
         #[test]
-        fn write_to_stream_respects_alloc_limit_bytes() -> gix_testtools::TestResult {
-            let data_path = SMALL_PACK;
-            let mut pack_iter = pack::data::input::BytesToEntriesIter::new_from_header(
-                io::BufReader::new(fs::File::open(fixture_path(data_path))?),
-                input::Mode::Verify,
-                input::EntryDataMode::Crc32,
-                gix_hash::Kind::Sha1,
-            )?;
-            let pack_version = pack_iter.version();
-
-            let prevent_allocation = Some(0);
-            let err = pack::index::write_data_iter_to_stream(
-                pack::index::Version::default(),
-                || {
-                    let file = std::fs::File::open(fixture_path(data_path))?;
-                    let map = unsafe { memmap2::MmapOptions::new().map_copy_read_only(&file)? };
-                    Ok((slice_map, map))
-                },
-                &mut pack_iter,
-                Some(1),
-                &mut progress::Discard,
-                &mut Vec::new(),
-                &AtomicBool::new(false),
-                gix_hash::Kind::Sha1,
-                prevent_allocation,
-                pack_version,
-            )
-            .expect_err("a zero allocation limit rejects non-empty delta-tree storage");
-
-            insta::assert_debug_snapshot!(err, "index writing must apply the allocation limit to delta-tree storage", @"The pack delta tree is too large to fit in memory");
-            Ok(())
-        }
-
-        #[test]
         fn lookup_missing() {
             let file = index::File::at(fixture_path(INDEX_V2), gix_hash::Kind::Sha1).unwrap();
             let prefix = gix_hash::Prefix::new(&gix_hash::Kind::Sha1.null(), 7).unwrap();
@@ -308,7 +333,7 @@ fn traverse_with_index_and_forward_ref_deltas() {
                 Ok(())
             },
             &mut progress::Discard,
-            &AtomicBool::new(false),
+            &|| false,
             index::traverse::with_index::Options::default(),
         )
         .unwrap();
@@ -316,27 +341,68 @@ fn traverse_with_index_and_forward_ref_deltas() {
 }
 
 #[test]
-fn traverse_with_index_respects_alloc_limit_bytes() -> gix_testtools::TestResult {
-    let index = index::File::at(fixture_path(SMALL_PACK_INDEX), gix_hash::Kind::Sha1)?;
-    let data = pack::data::File::at(fixture_path(SMALL_PACK), gix_hash::Kind::Sha1)?;
+fn tree_from_filtered_offsets_traverses_and_caps_speculative_allocation() -> gix_testtools::TestResult {
+    use gix_pack::cache::delta::traverse;
 
-    let prevent_allocation = Some(0);
-    let err = match index.traverse_with_index(
-        &data,
-        |_, _, _, _| Ok(()),
-        &mut progress::Discard,
-        &AtomicBool::new(false),
-        index::traverse::with_index::Options {
-            alloc_limit_bytes: prevent_allocation,
-            thread_limit: Some(1),
-            ..Default::default()
-        },
-    ) {
-        Ok(_) => panic!("a zero allocation limit rejects the first non-empty decoded object"),
-        Err(err) => err,
-    };
+    struct LargeUpperBound(std::ops::Range<usize>);
 
-    insta::assert_debug_snapshot!(err, "traverse_with_index must pass its allocation limit to delta-tree traversal", @"Entry too large to fit in memory");
+    impl Iterator for LargeUpperBound {
+        type Item = usize;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            self.0.next()
+        }
+
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (0, Some(usize::MAX))
+        }
+    }
+
+    let object_hash = gix_hash::Kind::Sha1;
+    let data = pack::data::File::at(fixture_path(SMALL_PACK), object_hash)?;
+    let index = index::File::at(fixture_path(SMALL_PACK_INDEX), object_hash)?;
+    let sorted_offsets = index.sorted_offsets()?;
+    let first_offset = sorted_offsets[0];
+    let first_entry_end = sorted_offsets[1];
+    for count in [0, 1] {
+        let offsets = LargeUpperBound(0..count).map(|_| first_offset);
+        let mut visited = 0;
+        let offsets = offsets.inspect(|_| visited += 1);
+        let tree = gix_pack::cache::delta::Tree::from_offsets_in_pack(
+            data.path(),
+            offsets,
+            &|offset| *offset,
+            &|_| Ok(None),
+            &mut progress::Discard,
+            &|| false,
+            object_hash,
+        )?;
+        assert_eq!(
+            visited, count,
+            "the upper size hint must not reject entries before iteration"
+        );
+        let outcome = tree.traverse(
+            |slice, data| data.entry_slice(slice),
+            &data,
+            data.pack_end() as u64,
+            |offset, _, context| {
+                assert_eq!(context.entry.pack_offset(), *offset, "the selected object is visited");
+                assert_eq!(
+                    context.entry_end, first_entry_end,
+                    "the inspector receives the physical end of the entry"
+                );
+                Ok(())
+            },
+            traverse::Options {
+                object_progress: Box::new(progress::Discard),
+                size_progress: &mut progress::Discard,
+                thread_limit: Some(1),
+                should_interrupt: &|| false,
+                object_hash,
+            },
+        )?;
+        assert_eq!(outcome.roots.len(), count, "only selected base objects were traversed");
+    }
     Ok(())
 }
 
@@ -347,14 +413,11 @@ fn from_memory_backing_supports_verification_and_traversal() {
     let index = memory_backed_index(SMALL_PACK_INDEX);
     let data = pack_from_memory_at(SMALL_PACK);
     assert_eq!(
-        index
-            .verify_checksum(&mut progress::Discard, &AtomicBool::new(false))
-            .unwrap(),
+        index.verify_checksum(&mut progress::Discard, &|| false).unwrap(),
         index.index_checksum()
     );
     assert_eq!(
-        data.verify_checksum(&mut progress::Discard, &AtomicBool::new(false))
-            .unwrap(),
+        data.verify_checksum(&mut progress::Discard, &|| false).unwrap(),
         data.checksum()
     );
 
@@ -367,7 +430,7 @@ fn from_memory_backing_supports_verification_and_traversal() {
                 Ok(())
             },
             &mut progress::Discard,
-            &AtomicBool::new(false),
+            &|| false,
             gix_pack::index::traverse::with_index::Options::default(),
         )
         .unwrap();
@@ -390,6 +453,31 @@ static MODES: &[index::verify::Mode] = &[
     index::verify::Mode::HashCrc32Decode,
     index::verify::Mode::HashCrc32DecodeEncode,
 ];
+
+#[test]
+fn empty_pack_statistics() -> gix_error::TestResult {
+    for version in ["1", "2"] {
+        let fixture = gix_testtools::scripted_fixture_read_only_with_args("make_empty_pack.sh", [version])?;
+        let path = fixture.join("empty.pack");
+        let bundle = pack::Bundle::at(&path, crate::object_hash())?;
+        let expected = index::traverse::Statistics {
+            pack_size: path.metadata()?.len(),
+            ..Default::default()
+        };
+        for &traversal in ALGORITHMS {
+            let outcome = bundle.verify_integrity(
+                &mut progress::Discard,
+                &|| false,
+                index::verify::integrity::Options {
+                    traversal,
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(outcome.pack_traverse_outcome, expected, "only the pack size is nonzero");
+        }
+    }
+    Ok(())
+}
 
 #[test]
 fn pack_lookup() -> gix_testtools::TestResult {
@@ -495,7 +583,7 @@ fn pack_lookup() -> gix_testtools::TestResult {
                             }
                         }),
                         &mut progress::Discard,
-                        &AtomicBool::new(false)
+                        &|| false
                     )
                     .map(|o| (o.actual_index_checksum, o.pack_traverse_statistics))?,
                     (idx.index_checksum(), Some(stats.to_owned())),
@@ -508,9 +596,10 @@ fn pack_lookup() -> gix_testtools::TestResult {
             .values()
             .map(|v| *v as usize)
             .sum::<usize>();
-        let sorted_offsets = idx.sorted_offsets();
+        let sorted_offsets = idx.sorted_offsets()?;
         assert_eq!(num_objects, sorted_offsets.len());
         for idx_entry in idx.iter() {
+            let idx_entry = idx_entry?;
             let pack_entry = pack.entry(idx_entry.pack_offset)?;
             assert_ne!(pack_entry.data_offset, idx_entry.pack_offset);
             assert!(sorted_offsets.binary_search(&idx_entry.pack_offset).is_ok());
@@ -560,54 +649,6 @@ fn pack_lookup() -> gix_testtools::TestResult {
 }
 
 #[test]
-fn verify_integrity_respects_pack_alloc_limit_bytes() -> gix_testtools::TestResult {
-    let mut errors = Vec::new();
-    let prevent_allocation = Some(0);
-    let idx = index::File::at(fixture_path(SMALL_PACK_INDEX), gix_hash::Kind::Sha1)?;
-    let pack = pack::data::File::at(fixture_path(SMALL_PACK), gix_hash::Kind::Sha1)?
-        .with_alloc_limit_bytes(prevent_allocation);
-
-    for traversal in [
-        gix_pack::index::traverse::Algorithm::Lookup,
-        gix_pack::index::traverse::Algorithm::DeltaTreeLookup,
-    ] {
-        let err = match idx.verify_integrity(
-            Some(gix_pack::index::verify::PackContext {
-                data: &pack,
-                options: gix_pack::index::verify::integrity::Options {
-                    traversal,
-                    thread_limit: Some(1),
-                    ..Default::default()
-                },
-            }),
-            &mut progress::Discard,
-            &AtomicBool::new(false),
-        ) {
-            Ok(_) => panic!("{traversal:?}: a zero allocation limit rejects the first non-empty decoded object"),
-            Err(err) => err,
-        };
-
-        errors.push((traversal, err));
-    }
-    insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&(errors), &[]), "both traversal algorithms respect the pack's decoded-object allocation limit", @"
-    [
-        (
-            Lookup,
-            Object Oid(1) at offset 12 could not be decoded
-            
-            Caused by:
-                0: Entry too large to fit in memory,
-        ),
-        (
-            DeltaTreeLookup,
-            Entry too large to fit in memory,
-        ),
-    ]
-    ");
-    Ok(())
-}
-
-#[test]
 fn iter() -> gix_testtools::TestResult {
     for (path, kind, num_objects, index_checksum, pack_checksum) in [
         (
@@ -639,7 +680,7 @@ fn iter() -> gix_testtools::TestResult {
             idx.verify_integrity(
                 None::<gix_pack::index::verify::PackContext<'_, fn() -> cache::Never>>,
                 &mut progress::Discard,
-                &AtomicBool::new(false)
+                &|| false
             )
             .map(|o| (o.actual_index_checksum, o.pack_traverse_statistics))?,
             (idx.index_checksum(), None)

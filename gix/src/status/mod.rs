@@ -1,6 +1,11 @@
 pub use gix_status as plumbing;
 
-use crate::{Repository, Result, config, config::cache::util::ApplyLeniencyDefault, util::OwnedOrStaticAtomicBool};
+use crate::{Repository, Result, config, config::cache::util::ApplyLeniencyDefault};
+
+#[cfg(feature = "parallel")]
+type Interrupt<'repo> = std::sync::Arc<dyn Fn() -> bool + Send + Sync + 'static>;
+#[cfg(not(feature = "parallel"))]
+type Interrupt<'repo> = Box<dyn Fn() -> bool + Sync + 'repo>;
 
 /// A structure to hold options configuring the status request, which can then be turned into an iterator.
 pub struct Platform<'repo, Progress>
@@ -14,15 +19,15 @@ where
     submodules: Submodule,
     index_worktree_options: index_worktree::Options,
     tree_index_renames: tree_index::TrackRenames,
-    should_interrupt: Option<OwnedOrStaticAtomicBool>,
+    should_interrupt: Option<Interrupt<'repo>>,
 }
 
 /// How to obtain a submodule's status.
 #[derive(Copy, Clone, Debug, Ord, PartialOrd, Eq, PartialEq, Hash)]
 pub enum Submodule {
-    /// Use the `diff.submoduleIgnore` configuration to determine, or if not set,
-    /// use the submodule's own ['ignore' value](crate::Submodule::ignore) to determine
-    /// which submodules participate in the status query, and to which extent.
+    /// Use an eligible `diff.ignoreSubmodules` setting or fall back to the submodule's own
+    /// [`ignore` value](crate::Submodule::ignore) to determine which submodules participate
+    /// in the status query and to what extent.
     AsConfigured {
         /// If `true`, default `false`, the computation will stop once the first in a ladder operations
         /// ordered from cheap to expensive shows that the submodule is dirty.
@@ -99,17 +104,16 @@ impl Repository {
             head_tree: Some(None),
             tree_index_renames: Default::default(),
             index_worktree_options: index_worktree::Options {
-                sorting: None,
                 dirwalk_options: Some(self.dirwalk_options()?),
-                rewrites: None,
-                thread_limit: None,
+                ..Default::default()
             },
         };
 
         let untracked = self
             .config
             .resolved
-            .string(config::tree::Status::SHOW_UNTRACKED_FILES)
+            .string_implicit(config::tree::Status::SHOW_UNTRACKED_FILES)
+            .flatten()
             .map(|value| {
                 config::tree::Status::SHOW_UNTRACKED_FILES
                     .try_into_show_untracked_files(value)

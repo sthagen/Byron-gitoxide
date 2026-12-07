@@ -6,6 +6,8 @@ fn blob_id(repo: &Repository, data: &[u8]) -> gix_hash::ObjectId {
     gix_object::compute_hash(repo.object_hash(), gix_object::Kind::Blob, data).expect("valid object hash")
 }
 
+#[cfg(feature = "attributes")]
+mod attributes;
 #[cfg(feature = "blame")]
 mod blame;
 mod branch;
@@ -14,6 +16,8 @@ pub(crate) mod config;
 mod excludes;
 #[cfg(feature = "attributes")]
 mod filter;
+#[cfg(feature = "fsmonitor-server")]
+mod fsmonitor;
 mod location;
 #[cfg(feature = "mailmap")]
 mod mailmap;
@@ -21,6 +25,8 @@ mod mailmap;
 mod merge;
 #[cfg(feature = "notes")]
 mod note;
+#[cfg(feature = "notify")]
+mod notify;
 mod object;
 mod open;
 #[cfg(feature = "attributes")]
@@ -31,6 +37,10 @@ mod shallow;
 mod state;
 #[cfg(feature = "attributes")]
 mod submodule;
+#[cfg(feature = "merge")]
+mod submodule_merge;
+#[cfg(feature = "merge")]
+mod submodule_merge_provider;
 mod worktree;
 
 mod format_version {
@@ -116,6 +126,53 @@ mod index {
     use gix_testtools::TestResult;
 
     #[test]
+    fn checksum_verification_respects_configuration_trust() -> TestResult {
+        use gix_sec::Trust;
+
+        let (fixture, ()) = gix_testtools::scripted_fixture_read_only_with_post("make_basic_repo.sh", 1, |fixture| {
+            if let gix_testtools::FixtureState::Uninitialized(path) = fixture {
+                let index_path = path.join(".git/index");
+                let mut index = std::fs::read(&index_path)?;
+                *index.last_mut().expect("the index has a checksum") ^= 1;
+                std::fs::write(index_path, index)?;
+            }
+            Ok(())
+        })?;
+        for (trust, options, use_config) in [
+            (Trust::Reduced, crate::restricted(), false),
+            (Trust::Full, crate::restricted(), true),
+            (
+                Trust::Full,
+                crate::restricted().filter_config_section(|meta| meta.source != gix_config::Source::Local),
+                false,
+            ),
+            (
+                Trust::Reduced,
+                crate::restricted().filter_config_section(|_| true),
+                true,
+            ),
+        ] {
+            let mut repo = gix::open_opts(&fixture, options.strict_config(true))?;
+            repo.config_snapshot_mut()
+                .append_config(["index.skipHash=false"], gix_config::Source::User)?;
+            repo.config_snapshot_mut()
+                .append(gix_config::File::from_bytes_no_includes(
+                    b"[index]
+                        skipHash = true
+                    ",
+                    gix_config::file::Metadata::from(gix_config::Source::Local).with(trust),
+                    Default::default(),
+                )?)?;
+            assert_eq!(
+                repo.open_index().is_ok(),
+                use_config,
+                "only eligible configuration can disable index checksum verification"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn missing_shared_index_is_an_error() -> TestResult {
         let (repo, _tmp) = crate::basic_rw_repo()?;
         let workdir = repo.workdir().expect("the fixture has a worktree");
@@ -149,7 +206,7 @@ mod index {
     fn basics() -> TestResult {
         let repo = crate::named_subrepo_opts("make_basic_repo.sh", "unborn", gix::open::Options::isolated())?;
         let err = repo.index().expect_err("the fixture has no index");
-        insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&err, &[(&repo.current_dir().join(repo.git_dir()).to_string_lossy(), "<git-dir>")]), "a missing index has standard not-found classification", @r#"
+        insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&err, &[(&repo.git_dir().to_string_lossy(), "<git-dir>")]), "a missing index has standard not-found classification", @r#"
         Message {
             message: "Could not find index file at \"<git-dir>/index\" for opening.",
             class: NotFound,
@@ -184,9 +241,35 @@ mod index {
 #[cfg(feature = "dirwalk")]
 mod dirwalk {
     use gix_testtools::TestResult;
-    use std::sync::atomic::AtomicBool;
+    #[cfg(feature = "parallel")]
+    use std::sync::{Arc, atomic::AtomicBool};
 
     use gix_dir::{entry::Kind::*, walk::EmissionMode};
+
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn dropping_dirwalk_leaves_its_caller_flag_clear() -> TestResult {
+        use std::sync::atomic::Ordering;
+
+        let repo = crate::named_repo("make_basic_repo.sh")?;
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let mut iter = repo.dirwalk_iter(
+            repo.index()?,
+            None::<&str>,
+            {
+                let interrupt = Arc::clone(&interrupt);
+                move || interrupt.load(Ordering::Relaxed)
+            },
+            repo.dirwalk_options()?,
+        )?;
+        assert!(iter.next().transpose()?.is_some(), "the walk yields an untracked entry");
+        drop(iter);
+        assert!(
+            !interrupt.load(Ordering::Relaxed),
+            "dropping the iterator does not request caller cancellation"
+        );
+        Ok(())
+    }
 
     #[test]
     fn basics() -> TestResult {
@@ -194,13 +277,7 @@ mod dirwalk {
         let untracked_only = repo.dirwalk_options()?.emit_untracked(EmissionMode::CollapseDirectory);
         let mut collect = gix::dir::walk::delegate::Collect::default();
         let index = repo.index()?;
-        repo.dirwalk(
-            &index,
-            None::<&str>,
-            &AtomicBool::default(),
-            untracked_only,
-            &mut collect,
-        )?;
+        repo.dirwalk(&index, None::<&str>, untracked_only, &mut collect)?;
         // `some/` (a tree of only empty directories) is skipped now that empty trees collapse
         // to an empty directory and aren't emitted by default, matching Git which treats it as clean (#2490).
         let expected = [
@@ -223,7 +300,7 @@ mod dirwalk {
             expected,
             "note how bare repos are just directories by default"
         );
-        let mut iter = repo.dirwalk_iter(index, None::<&str>, Default::default(), untracked_only)?;
+        let mut iter = repo.dirwalk_iter(index, None::<&str>, || false, untracked_only)?;
         let mut actual: Vec<_> = iter
             .by_ref()
             .map(std::result::Result::unwrap)
@@ -244,6 +321,50 @@ mod dirwalk {
         );
         Ok(())
     }
+
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn dirwalk_iter_reports_a_worker_panic() -> TestResult {
+        let repo = crate::named_repo("make_basic_repo.sh")?;
+        let mut iter = repo.dirwalk_iter(
+            repo.index()?,
+            None::<&str>,
+            || panic!("interrupt predicate failed"),
+            repo.dirwalk_options()?,
+        )?;
+        let Err(err) = iter.next().expect("the iterator yields a terminal error") else {
+            panic!("the walk must not emit entries after a worker panic");
+        };
+        assert_eq!(
+            err.to_string(),
+            "Directory walk worker panicked: interrupt predicate failed",
+            "the error identifies the worker and preserves the panic message"
+        );
+        assert!(iter.next().is_none(), "the error is yielded only once");
+        assert!(iter.into_outcome().is_none(), "a failed walk has no outcome");
+        Ok(())
+    }
+
+    #[test]
+    fn dirwalk_iter_reports_caller_cancellation() -> TestResult {
+        let repo = crate::named_repo("make_basic_repo.sh")?;
+        let cancelled = std::cell::Cell::new(true);
+        #[cfg(feature = "parallel")]
+        let should_interrupt = move || cancelled.get();
+        #[cfg(not(feature = "parallel"))]
+        let should_interrupt = || cancelled.get();
+        let err = repo
+            .dirwalk_iter(repo.index()?, None::<&str>, should_interrupt, repo.dirwalk_options()?)
+            .and_then(|mut iter| {
+                iter.try_for_each(|entry| {
+                    entry?;
+                    panic!("a pre-cancelled walk must not emit entries");
+                })
+            })
+            .expect_err("the iterator reports the caller's cancellation");
+        assert!(err.is_cancelled(), "the iterator returns a cancellation error");
+        Ok(())
+    }
 }
 
 #[test]
@@ -252,10 +373,20 @@ fn size_in_memory() {
     // The selected index path adds one `PathBuf` to the repository.
     // Network-client features add protocol permission caching to `Repository::config`,
     // which grows the type by one more cached cell.
-    let limit = 1500;
+    // The ODB handle's sharing policy brings the Windows workspace layout to 1504 bytes.
+    // Also allow for the related-repository callback and the refresh policy in both the ODB handle and config cache.
+    // Linux x86-64 feature tests measured 1552 bytes with SHA-256 and either network client.
+    let limit = if cfg!(all(
+        feature = "sha256",
+        any(feature = "blocking-network-client", feature = "async-network-client")
+    )) {
+        1552
+    } else {
+        1544
+    };
     assert!(
         actual_size <= limit,
-        "size of Repository shouldn't change without us noticing, it's meant to be cloned: should have been below {limit:?}, was {actual_size}"
+        "size of Repository shouldn't change without us noticing, it's meant to be cloned: should have been at most {limit:?}, was {actual_size}"
     );
 }
 

@@ -1,19 +1,17 @@
 use std::{
     io::{BufReader, IsTerminal, stdin},
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
 };
 
 use clap::{CommandFactory, Parser};
 use gitoxide_core as core;
 use gitoxide_core::{pack::verify, repository::PathsOrPatterns};
+#[cfg(feature = "gitoxide-core-tools-corpus")]
+use gix::error::OptionExt;
 use gix::{
     Result,
     bstr::{BString, io::BufReadExt},
-    error::{OptionExt, ResultExt, bail, message},
+    error::{ResultExt, bail, message},
 };
 
 use crate::{
@@ -24,7 +22,7 @@ use crate::{
         },
         show_progress,
     },
-    shared::pretty::{init_tracing, prepare_and_run},
+    shared::pretty::{generate_completions, init_tracing, prepare_and_run},
 };
 
 pub fn main() -> Result<()> {
@@ -32,10 +30,7 @@ pub fn main() -> Result<()> {
     let thread_limit = args.threads;
     let verbose = args.verbose;
     let format = args.format;
-    #[cfg(feature = "tracing")]
-    let trace = args.trace;
-    #[cfg(not(feature = "tracing"))]
-    let trace = 0;
+    let trace = args.tracing.trace;
     let cmd = args.cmd;
     #[cfg(feature = "tix")]
     let cmd = match cmd {
@@ -59,7 +54,8 @@ pub fn main() -> Result<()> {
         .and_then(crate::shared::pretty::TraceGuard::output)
         .unwrap_or_default();
     let object_hash = args.object_hash;
-    let config = args.config;
+    let repo_trust = args.repo_trust;
+    let config_overrides = args.config;
     let repository = args.repository;
     let repository_path = repository.clone();
     enum Mode {
@@ -70,43 +66,35 @@ pub fn main() -> Result<()> {
     }
 
     let repository = {
-        let config = config.clone();
-        move |mut mode: Mode| -> Result<gix::Repository> {
-            let mut mapping: gix::sec::trust::Mapping<gix::open::Options> = Default::default();
-            if !config.is_empty() {
-                mode = match mode {
-                    Mode::Lenient => Mode::Strict,
-                    Mode::LenientWithGitInstallConfig => Mode::StrictWithGitInstallConfig,
-                    _ => mode,
-                };
-            }
+        let config_overrides = config_overrides.clone();
+        move |mode: Mode| -> Result<gix::Repository> {
             let strict_toggle = matches!(mode, Mode::Strict | Mode::StrictWithGitInstallConfig) || args.strict;
-            mapping.full = mapping.full.strict_config(strict_toggle);
-            mapping.reduced = mapping.reduced.strict_config(strict_toggle);
             let git_installation = matches!(
                 mode,
                 Mode::StrictWithGitInstallConfig | Mode::LenientWithGitInstallConfig
             );
-            let to_match_settings = |mut opts: gix::open::Options| {
-                opts.permissions.config.git_binary = git_installation;
-                opts.permissions.attributes.git_binary = git_installation;
-                if config.is_empty() {
-                    opts
-                } else {
-                    opts.cli_overrides(config.clone())
-                }
+            let configure_open_options = |options: gix::open::Options| {
+                let mut options = options.strict_config(strict_toggle);
+                options.permissions.config.git_binary = git_installation;
+                options.permissions.attributes.git_binary = git_installation;
+                config_overrides.apply(options)
             };
-            mapping.full.modify(to_match_settings);
-            mapping.reduced.modify(to_match_settings);
-            let mut repo = gix::ThreadSafeRepository::discover_with_environment_overrides_opts(
-                repository,
-                Default::default(),
-                mapping,
-            )
-            .map(gix::Repository::from)?;
-            if !config.is_empty() {
+            let mut repo = match repo_trust {
+                Some(trust) => trust
+                    .apply(configure_open_options(gix::open::Options::default_for_level(
+                        trust.level(),
+                    )))
+                    .discover_with_environment_overrides(&repository),
+                None => gix::ThreadSafeRepository::discover_with_environment_overrides_opts(
+                    &repository,
+                    Default::default(),
+                    |options, _| configure_open_options(options),
+                )
+                .map(Into::into),
+            }?;
+            if !config_overrides.values.is_empty() {
                 repo.config_snapshot_mut()
-                    .append_config(config.iter(), gix::config::Source::Cli)
+                    .append_config(config_overrides.values.iter(), gix::config::Source::Cli)
                     .or_raise(|| message("Unable to parse command-line configuration"))?;
             }
             {
@@ -123,25 +111,60 @@ pub fn main() -> Result<()> {
         }
     };
 
+    let config = config_overrides.values;
     let auto_verbose = !args.no_verbose;
 
-    let should_interrupt = Arc::new(AtomicBool::new(false));
-    #[expect(unsafe_code)]
-    unsafe {
-        // SAFETY: The closure doesn't use mutexes or memory allocation, so it should be safe to call from a signal handler.
-        gix::interrupt::init_handler(1, {
-            let should_interrupt = Arc::clone(&should_interrupt);
-            move || should_interrupt.store(true, Ordering::SeqCst)
-        })?;
-    }
+    gix::interrupt::init_handler_default(1)?;
+    let should_interrupt = gix::interrupt::is_triggered;
 
     match cmd {
+        Subcommands::Notify(command) => core::notify::function(
+            &command.paths,
+            !command.non_recursive,
+            gix::notify::plumbing::Options {
+                max_events: command.max_events.get(),
+                max_bytes: command.max_bytes.get(),
+                root_check_interval: (command.root_check_ms != 0)
+                    .then(|| std::time::Duration::from_millis(command.root_check_ms)),
+            },
+            gix::notify::plumbing::Budget {
+                max_events: command.batch_events.get(),
+                max_bytes: command.batch_bytes.get(),
+            },
+            std::io::stdout().lock(),
+            std::io::stderr().lock(),
+            should_interrupt,
+        ),
+        Subcommands::Watch(command) => {
+            let (options, poll_interval) = command.into_options()?;
+            let monitor = repository(Mode::Lenient)?.monitor(options)?;
+            core::repository::watch::function(
+                monitor,
+                poll_interval,
+                || repository(Mode::Lenient),
+                std::io::stdout().lock(),
+                std::io::stderr().lock(),
+                should_interrupt,
+            )
+        }
+        Subcommands::Fsmonitor(command) => core::repository::fsmonitor::execute(
+            repository(Mode::Strict)?,
+            command.into_command(),
+            config,
+            std::io::stdout().lock(),
+            should_interrupt,
+        ),
         #[cfg(feature = "tix")]
         Subcommands::Tix(command) => command.run_as(
             repository(Mode::Lenient)?.into_sync(),
             gix_tix::command::Invocation::GixTix,
         ),
-        Subcommands::Env => prepare_and_run("env", verbose, None, move |_progress, out, _err| core::env(out, format)),
+        Subcommands::Env => prepare_and_run("env", verbose, None, move |_progress, out, _err| {
+            let repo_trust = repository(Mode::LenientWithGitInstallConfig)
+                .ok()
+                .map(|repo| repo.git_dir_trust());
+            core::env(repo_trust, out, format)
+        }),
         Subcommands::Editor { paths } => core::repository::editor(repository(Mode::Lenient)?, paths),
         Subcommands::Merge(merge::Platform { cmd }) => match cmd {
             merge::SubCommands::File {
@@ -240,11 +263,27 @@ pub fn main() -> Result<()> {
                 core::repository::diff::file(repository(Mode::Lenient)?, out, old_revspec, new_revspec)
             }),
         },
-        Subcommands::Log(crate::plumbing::options::log::Platform { pathspec }) => {
-            prepare_and_run("log", verbose, None, move |_progress, out, _err| {
-                core::repository::log::log(repository(Mode::Lenient)?, out, pathspec)
-            })
-        }
+        Subcommands::Log(crate::plumbing::options::log::Platform {
+            sort,
+            first_parent,
+            revisions,
+            pathspecs,
+        }) => prepare_and_run("log", verbose, None, move |_progress, out, _err| {
+            core::repository::log::log(
+                repository(Mode::Lenient)?,
+                out,
+                pathspecs,
+                core::repository::log::Options {
+                    revisions,
+                    sorting: sort.into(),
+                    parents: if first_parent {
+                        gix::traverse::commit::Parents::First
+                    } else {
+                        gix::traverse::commit::Parents::All
+                    },
+                },
+            )
+        }),
         Subcommands::Worktree(worktree::Platform { cmd }) => match cmd {
             worktree::SubCommands::List => {
                 prepare_and_run("worktree-list", verbose, None, move |_progress, out, _err| {
@@ -322,7 +361,9 @@ pub fn main() -> Result<()> {
         }),
         Subcommands::Status(crate::plumbing::options::status::Platform {
             ignored,
+            skip_ignored_directory_checks,
             untracked,
+            ahead_behind,
             format: status_format,
             statistics,
             submodules,
@@ -338,6 +379,7 @@ pub fn main() -> Result<()> {
                 err,
                 progress,
                 core::repository::status::Options {
+                    skip_ignored_directory_checks,
                     format: match status_format.unwrap_or_default() {
                         crate::plumbing::options::status::Format::Simplified => {
                             core::repository::status::Format::Simplified
@@ -361,7 +403,8 @@ pub fn main() -> Result<()> {
                     }),
                     output_format: format,
                     statistics,
-                    thread_limit: thread_limit.or(cfg!(target_os = "macos").then_some(3)), // TODO: make this a configurable when in `gix`, this seems to be optimal on MacOS, linux scales though! MacOS also scales if reading a lot of files for refresh index
+                    ahead_behind,
+                    thread_limit,
                     allow_write: !no_write,
                     index_worktree_renames: index_worktree_renames.map(|percentage| percentage.unwrap_or(0.5)),
                     submodules: submodules.map(|submodules| match submodules {
@@ -700,6 +743,7 @@ pub fn main() -> Result<()> {
                         let output_statistics = if statistics { Some(format) } else { None };
                         core::commitgraph::verify(
                             path,
+                            object_hash,
                             core::commitgraph::verify::Context {
                                 err,
                                 out,
@@ -861,7 +905,7 @@ pub fn main() -> Result<()> {
                             core::pack::receive::Context {
                                 thread_limit,
                                 format,
-                                should_interrupt,
+                                should_interrupt: &should_interrupt,
                                 out,
                                 object_hash,
                             },
@@ -889,7 +933,7 @@ pub fn main() -> Result<()> {
                             delete_pack,
                             sink_compress,
                             verify,
-                            should_interrupt,
+                            should_interrupt: Some(&should_interrupt),
                             object_hash,
                         },
                     )
@@ -910,6 +954,10 @@ pub fn main() -> Result<()> {
                     move |progress, out, err| {
                         let mode = verify_mode(decode, re_encode);
                         let output_statistics = if statistics { Some(format) } else { None };
+                        let decode_limits = gix::config::tree::gitoxide::Objects::decode_limits_from_overrides(
+                            repo_trust.map_or(gix::sec::Trust::Reduced, super::options::Trust::level),
+                            &config,
+                        )?;
                         verify::pack_or_pack_index(
                             path,
                             progress,
@@ -923,6 +971,7 @@ pub fn main() -> Result<()> {
                                 should_interrupt: &should_interrupt,
                                 object_hash,
                             },
+                            decode_limits,
                         )
                     },
                 )
@@ -956,12 +1005,31 @@ pub fn main() -> Result<()> {
                             verbose,
                             core::pack::multi_index::PROGRESS_RANGE,
                             move |progress, _out, _err| {
+                                let repo = (multi_index_path
+                                    == std::path::Path::new(".git/objects/pack/multi-pack-index"))
+                                .then(|| repository(Mode::Lenient));
+                                let shared_repository_permissions = match repo {
+                                    Some(Ok(repo)) => {
+                                        let repository_index =
+                                            repo.objects.store_ref().path().join("pack/multi-pack-index");
+                                        if gix::path::realpath(&multi_index_path)?
+                                            == gix::path::realpath(repository_index)?
+                                        {
+                                            repo.refs.shared_repository_permissions
+                                        } else {
+                                            gix::fs::SharedPermissions::Umask
+                                        }
+                                    }
+                                    Some(Err(err)) if !err.is_not_found() => return Err(err),
+                                    _ => gix::fs::SharedPermissions::Umask,
+                                };
                                 core::pack::multi_index::create(
                                     index_paths,
                                     multi_index_path,
                                     progress,
                                     &should_interrupt,
                                     object_hash,
+                                    shared_repository_permissions,
                                 )
                             },
                         ),
@@ -998,7 +1066,7 @@ pub fn main() -> Result<()> {
                                     format,
                                     out,
                                     object_hash,
-                                    should_interrupt: &gix::interrupt::IS_INTERRUPTED,
+                                    should_interrupt,
                                 },
                             )
                         },
@@ -1379,23 +1447,7 @@ pub fn main() -> Result<()> {
                 statistics.then_some(err),
             )
         }),
-        Subcommands::Completions { shell, out_dir } => {
-            prepare_and_run("completions", false, None, move |_progress, out, _err| {
-                let mut app = Args::command();
-
-                let shell = shell
-                    .or_else(clap_complete::Shell::from_env)
-                    .ok_or_raise(|| message("The shell could not be derived from the environment"))?;
-
-                let bin_name = app.get_name().to_owned();
-                if let Some(out_dir) = out_dir {
-                    clap_complete::generate_to(shell, &mut app, bin_name, &out_dir).or_error()?;
-                } else {
-                    clap_complete::generate(shell, &mut app, bin_name, out);
-                }
-                Ok(())
-            })
-        }
+        Subcommands::Completions { shell, out_dir } => generate_completions(Args::command(), shell, out_dir),
     }?;
     Ok(())
 }
@@ -1417,7 +1469,122 @@ fn verify_mode(decode: bool, re_encode: bool) -> verify::Mode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn notification_and_monitor_arguments_are_available() -> gix::error::TestResult {
+        use clap::Parser;
+
+        for arguments in [
+            vec!["gix", "notify"],
+            vec![
+                "gix",
+                "notify",
+                "directory",
+                "another",
+                "--non-recursive",
+                "--max-events",
+                "1",
+                "--batch-events",
+                "1",
+                "--root-check-ms",
+                "0",
+            ],
+            vec![
+                "gix",
+                "-r",
+                "repository",
+                "watch",
+                "--worktree-coverage",
+                "all",
+                "--poll-ms",
+                "10",
+            ],
+            vec!["gix", "fsmonitor", "start", "--idle-timeout", "3"],
+            vec!["gix", "fsmonitor", "hook", "2", "token", "--idle-timeout", "3"],
+            vec!["gix", "fsmonitor", "query", "-opaque-token"],
+        ] {
+            Args::try_parse_from(arguments)?;
+        }
+        for arguments in [
+            vec!["gix", "notify", "--max-events", "0"],
+            vec!["gix", "notify", "--max-bytes", "0"],
+            vec!["gix", "notify", "--batch-events", "0"],
+            vec!["gix", "notify", "--batch-bytes", "0"],
+            vec!["gix", "watch", "--all-worktrees", "--no-metadata"],
+            vec!["gix", "watch", "--retry-ms", "0"],
+            vec!["gix", "watch", "--poll-ms", "0"],
+            vec!["gix", "fsmonitor", "hook", "1", "token"],
+            vec!["gix", "fsmonitor", "status", "--idle-timeout", "3"],
+        ] {
+            assert!(
+                Args::try_parse_from(&arguments).is_err(),
+                "invalid coverage, scheduling, or protocol arguments are rejected: {arguments:?}"
+            );
+        }
+        Ok(())
+    }
     use super::*;
+
+    #[test]
+    fn watch_arguments_configure_application_paths_and_worktree_selection() -> gix::error::TestResult {
+        use clap::Parser;
+        use gix::notify::{Changes, Scope};
+
+        let args = Args::try_parse_from([
+            "gix",
+            "watch",
+            "--all-worktrees",
+            "--worktree-filter",
+            "repo/.git/worktrees/one",
+            "--worktree-filter",
+            "repo/.git/worktrees/two",
+            "--additional-path",
+            "application/state",
+            "--additional-path",
+            "application/events",
+        ])?;
+        let Subcommands::Watch(platform) = args.cmd else {
+            panic!("watch arguments select the repository monitor")
+        };
+        let (options, _) = platform.into_options()?;
+        assert_eq!(
+            options.worktree_filter,
+            Some(vec!["repo/.git/worktrees/one".into(), "repo/.git/worktrees/two".into()]),
+            "private Git directories filter native coverage"
+        );
+        assert_eq!(
+            options
+                .additional_paths
+                .iter()
+                .map(|path| path.path.as_path())
+                .collect::<Vec<_>>(),
+            [
+                std::path::Path::new("application/state"),
+                std::path::Path::new("application/events")
+            ],
+            "every application path reaches the monitor"
+        );
+        for path in options.additional_paths {
+            assert_eq!(
+                path.changes,
+                Changes {
+                    references: true,
+                    index: true,
+                    configuration: true,
+                    ignores: true,
+                    attributes: true,
+                    operations: true,
+                    layout: true,
+                    worktree: Some(Scope::All)
+                },
+                "application changes conservatively invalidate every cache"
+            );
+        }
+        assert!(
+            Args::try_parse_from(["gix", "watch", "--worktree-filter", "repo/.git/worktrees/one"]).is_err(),
+            "worktree filtering requires linked-worktree coverage"
+        );
+        Ok(())
+    }
 
     #[test]
     fn clap() {
@@ -1455,7 +1622,7 @@ mod tests {
         #[cfg(feature = "tracing")]
         {
             let args = Args::try_parse_from(["gix", "-tt", "tix"])?;
-            assert_eq!(args.trace, 2);
+            assert_eq!(args.tracing.trace, 2);
             assert_eq!(
                 Args::try_parse_from(["gix", "tix", "-t"])
                     .expect_err("embedded tix does not repeat the trace flag")

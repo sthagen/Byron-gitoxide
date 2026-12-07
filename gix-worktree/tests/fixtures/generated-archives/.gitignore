@@ -10,6 +10,10 @@ make_ignore_and_attributes_setup_sha256.tar
 # Bakes `git check-attr` baseline output, which may vary by git version.
 make_attributes_baseline.tar
 make_attributes_baseline_sha256.tar
+# The unreadable info/attributes fixture cannot be packed by an unprivileged user.
+make_attributes_info_precedence_unreadable*.tar*
+# Sparse flags and diagnostics are recorded from the host Git, not archived.
+make_sparse_baseline*.tar*
 # Uses `ln -s` (including a symlink to the base directory); symlinks do not
 # unpack on Windows without elevated privileges.
 symlink_stack.tar
@@ -18,3 +22,4 @@ symlink_stack.tar
 # Keep both argument variants ignored, including their SHA-256 archives.
 /make_symlinked_ignore_repo_indexed*.tar*
 /make_symlinked_ignore_repo_symlink*.tar*
+/make_worktree_lock_symlinks*.tar*

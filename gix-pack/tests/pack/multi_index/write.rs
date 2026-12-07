@@ -1,7 +1,7 @@
 use crate::Result;
 use std::{
+    cell::Cell,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
 };
 
 use gix_testtools::fixture_path;
@@ -66,7 +66,7 @@ fn interrupted_before_writing() {
             index_paths,
             &mut out,
             &mut progress::Discard,
-            &AtomicBool::new(true),
+            &|| true,
             gix_pack::multi_index::write::Options {
                 object_hash: gix_hash::Kind::Sha1,
             },
@@ -83,12 +83,47 @@ fn interrupted_before_writing() {
 }
 
 #[test]
+fn rejects_unused_large_offsets_before_writing() -> gix_testtools::TestResult {
+    let object_hash = gix_hash::Kind::Sha1;
+    let (_, index_path) = gix_testtools::scripted_fixture_read_only_with_args_with_post(
+        "make_large_offset_index.sh",
+        [crate::SMALL_PACK],
+        1,
+        |fixture| {
+            let path = fixture.path().join("unused-large-offset.idx");
+            if let gix_testtools::FixtureState::Uninitialized(_) = fixture {
+                let mut index = std::fs::read(fixture_path(crate::SMALL_PACK_INDEX))?;
+                let footer = index.split_off(index.len() - 2 * object_hash.len_in_bytes());
+                index.extend_from_slice(&0u64.to_be_bytes());
+                index.extend(footer);
+                std::fs::write(&path, index)?;
+            }
+            Ok(path)
+        },
+    )?;
+
+    let mut out = Vec::new();
+    let err = gix_pack::multi_index::write_from_index_paths(
+        vec![index_path],
+        &mut out,
+        &mut progress::Discard,
+        &|| false,
+        gix_pack::multi_index::write::Options { object_hash },
+    )
+    .err()
+    .expect("the large-offset table has an unused slot");
+    assert!(err.is_corrupted(), "the source index has inconsistent tables");
+    assert!(out.is_empty(), "the inconsistent source must produce no output");
+    Ok(())
+}
+
+#[test]
 fn interrupted_while_writing_chunks() {
-    struct InterruptOnWrite<'a>(&'a AtomicBool);
+    struct InterruptOnWrite<'a>(&'a Cell<bool>);
 
     impl std::io::Write for InterruptOnWrite<'_> {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.store(true, Ordering::Relaxed);
+            self.0.set(true);
             Ok(buf.len())
         }
 
@@ -97,12 +132,12 @@ fn interrupted_while_writing_chunks() {
         }
     }
 
-    let should_interrupt = AtomicBool::new(false);
+    let should_interrupt = Cell::new(false);
     let err = gix_pack::multi_index::write_from_index_paths(
         vec![fixture_path(crate::SMALL_PACK_INDEX)],
         &mut InterruptOnWrite(&should_interrupt),
         &mut progress::Discard,
-        &should_interrupt,
+        &|| should_interrupt.get(),
         gix_pack::multi_index::write::Options {
             object_hash: gix_hash::Kind::Sha1,
         },
@@ -170,14 +205,13 @@ impl WrittenMultiIndex {
 
         assert_eq!(
             self.file
-                .verify_integrity(&mut progress::Discard, &AtomicBool::new(false), Default::default())?
+                .verify_integrity(&mut progress::Discard, &|| false, Default::default())?
                 .actual_index_checksum,
             self.outcome.multi_index_checksum,
             "full integrity verification returns the written multi-index checksum"
         );
         assert_eq!(
-            self.file
-                .verify_integrity_fast(&mut progress::Discard, &AtomicBool::new(false))?,
+            self.file.verify_integrity_fast(&mut progress::Discard, &|| false)?,
             self.file.checksum(),
             "fast integrity verification returns the checksum read from the file"
         );
@@ -203,10 +237,10 @@ fn write_multi_index_from_pack_dir(pack_dir: &Path, object_hash: gix_hash::Kind)
         input_indices.clone(),
         &mut out,
         &mut progress::Discard,
-        &AtomicBool::new(false),
+        &|| false,
         gix_pack::multi_index::write::Options { object_hash },
     )?;
-    let file = gix_pack::multi_index::File::at(output_path, None)?;
+    let file = gix_pack::multi_index::File::at(output_path)?;
 
     Ok(WrittenMultiIndex {
         file,

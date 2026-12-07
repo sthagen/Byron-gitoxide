@@ -79,7 +79,7 @@ macro_rules! impl_partial_eq_str {
 
 #[path = "oid.rs"]
 mod borrowed;
-pub use borrowed::oid;
+pub use borrowed::{HexDisplay, oid};
 
 /// Hash functions and hash utilities
 pub mod hasher;
@@ -118,7 +118,7 @@ pub struct ChangeId(
 /// An example would `0000000000000000000000000000000032bd3242`, where `32bd3242` is the prefix,
 /// which would be able to match all hashes that *start with* `32bd3242`.
 #[derive(PartialEq, Eq, Hash, Ord, PartialOrd, Clone, Copy, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Prefix {
     bytes: ObjectId,
     hex_len: usize,

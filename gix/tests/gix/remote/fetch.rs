@@ -13,7 +13,6 @@ mod shallow {
 #[cfg(any(feature = "blocking-network-client", feature = "async-network-client-async-std"))]
 mod blocking_and_async_io {
     use gix_testtools::{Result, TestResult};
-    use std::sync::atomic::AtomicBool;
 
     use gix::{
         config::tree::Protocol,
@@ -61,7 +60,10 @@ mod blocking_and_async_io {
     fn pack_object_ids(index_path: Option<&std::path::Path>, hash: gix::hash::Kind) -> Vec<gix::ObjectId> {
         let index = gix::odb::pack::index::File::at(index_path.expect("pack index was written"), hash)
             .expect("written index can be read back");
-        let mut ids: Vec<_> = index.iter().map(|e| e.oid).collect();
+        let mut ids: Vec<_> = index
+            .iter()
+            .map(|e| e.expect("written index entry is valid").oid)
+            .collect();
         ids.sort();
         ids
     }
@@ -157,7 +159,7 @@ mod blocking_and_async_io {
         if gix_testtools::run_in_isolated_process()? {
             return Ok(());
         }
-        use gix::{config::tree::User, error::MetadataValue, interrupt::IS_INTERRUPTED};
+        use gix::{config::tree::User, error::MetadataValue, interrupt::is_triggered};
         use gix_odb::store::init::Slots;
         use gix_testtools::tempfile;
         fn create_empty_commit(repo: &gix::Repository) -> TestResult {
@@ -216,14 +218,29 @@ mod blocking_and_async_io {
 
             let local_dir = tempfile::tempdir()?;
             let (local_repo, _) = gix::clone::PrepareFetch::new(
-                remote_repo.path(),
+                gix::path::into_bstr(remote_repo.path())?,
                 local_dir.path(),
-                gix::create::Kind::Bare,
+                gix::create::Kind::WithWorktree,
                 Default::default(),
-                gix::open::Options::isolated().object_store_slots(Slots::Given(max_packs)),
+                gix::open::Options::isolated().object_store_slots(Slots::Limit(max_packs)),
             )?
-            .fetch_only(gix::progress::Discard, &IS_INTERRUPTED)?;
+            .fetch_only(gix::progress::Discard, &is_triggered)?;
 
+            let remote_head_name = "refs/remotes/origin/HEAD";
+            let default_branch = remote_repo.head_name()?.expect("the remote has a branch");
+            assert_eq!(
+                local_repo.find_remote("origin")?.default_branch()?,
+                Some(default_branch),
+                "the clone records the default branch without contacting the remote again"
+            );
+            assert!(
+                local_repo
+                    .find_reference(remote_head_name)?
+                    .target()
+                    .try_name()
+                    .is_some(),
+                "remote HEAD tracks the default symbolically so it follows subsequent fetches"
+            );
             let remote = local_repo
                 .branch_remote(
                     local_repo.head_ref()?.expect("branch available").name().shorten(),
@@ -242,9 +259,16 @@ mod blocking_and_async_io {
                 match remote
                     .connect(Fetch)?
                     .prepare_fetch(gix::progress::Discard, Default::default())?
-                    .receive(gix::progress::Discard, &IS_INTERRUPTED)
+                    .receive(gix::progress::Discard, &is_triggered)
                 {
-                    Ok(out) => check_fetch_output(&local_repo, out, expected_object_count)?,
+                    Ok(out) => {
+                        check_fetch_output(&local_repo, out, expected_object_count)?;
+                        assert_eq!(
+                            local_repo.find_reference(remote_head_name)?.peel_to_id()?,
+                            remote_repo.head_id()?,
+                            "remote HEAD follows the default tracking branch after fetching its new tip"
+                        );
+                    }
                     Err(err) => {
                         let context = err.metadata().next().expect("index capacity details");
                         assert_eq!(
@@ -255,8 +279,7 @@ mod blocking_and_async_io {
                             ),
                             "each fetch adds one pack beyond the configured capacity"
                         );
-                        // But opening a new repo will always be able to read all objects
-                        // as it dynamically sizes the otherwise static slotmap.
+                        // Open with automatic sizing to read the packs beyond the fixed limit.
                         let local_repo = gix::open_opts(
                             local_repo.path(),
                             gix::open::Options::isolated().object_store_slots(slots),
@@ -284,7 +307,7 @@ mod blocking_and_async_io {
         remote
             .connect(Fetch)?
             .prepare_fetch(gix::progress::Discard, Default::default())?
-            .receive(gix::progress::Discard, &AtomicBool::default())?;
+            .receive(gix::progress::Discard, &|| false)?;
 
         assert!(
             repo.path().join("HEAD").metadata().or_error()?.is_file(),
@@ -306,7 +329,7 @@ mod blocking_and_async_io {
         let tmp = gix_testtools::tempfile::TempDir::new()?;
         let remote_repo = remote::repo("base");
         let (_repo, out) = gix::clone::PrepareFetch::new(
-            remote::repo("multi_round/server").path(),
+            gix::path::into_bstr(remote::repo("multi_round/server").path())?,
             tmp.path(),
             gix::create::Kind::Bare,
             Default::default(),
@@ -326,7 +349,7 @@ mod blocking_and_async_io {
                 Ok(r)
             }
         })
-        .fetch_only(gix::progress::Discard, &AtomicBool::default())?;
+        .fetch_only(gix::progress::Discard, &|| false)?;
 
         match out.status {
             Status::Change {
@@ -374,7 +397,7 @@ mod blocking_and_async_io {
         let daemon = spawn_git_daemon_if_async(remote_repo.workdir().expect("non-bare"))?;
         let mut remote = into_daemon_remote_if_async(
             local_repo
-                .remote_at(remote_repo.workdir().expect("non-bare"))?
+                .remote_at(gix::path::into_bstr(remote_repo.workdir().expect("non-bare"))?)?
                 .with_fetch_tags(fetch::Tags::None),
             daemon.as_ref(),
             None,
@@ -386,7 +409,7 @@ mod blocking_and_async_io {
             .await?
             .prepare_fetch(gix::progress::Discard, Default::default())
             .await?
-            .receive(gix::progress::Discard, &AtomicBool::default())
+            .receive(gix::progress::Discard, &|| false)
             .await?;
 
         assert!(
@@ -432,7 +455,7 @@ mod blocking_and_async_io {
         let daemon = spawn_git_daemon_if_async(remote_repo.workdir().expect("non-bare"))?;
         let mut remote = into_daemon_remote_if_async(
             local_repo
-                .remote_at(remote_repo.workdir().expect("non-bare"))?
+                .remote_at(gix::path::into_bstr(remote_repo.workdir().expect("non-bare"))?)?
                 .with_fetch_tags(fetch::Tags::None),
             daemon.as_ref(),
             None,
@@ -444,7 +467,7 @@ mod blocking_and_async_io {
             .await?
             .prepare_fetch(gix::progress::Discard, Default::default())
             .await?
-            .receive(gix::progress::Discard, &AtomicBool::default())
+            .receive(gix::progress::Discard, &|| false)
             .await?;
 
         assert_eq!(
@@ -477,16 +500,31 @@ mod blocking_and_async_io {
                     let client_repo = remote::repo("multi_round/client");
                     let daemon = spawn_git_daemon_if_async(client_repo.workdir().expect("non-bare"))?;
                     let tmp = TempDir::new()?;
-                    let repo = gix::prepare_clone_bare(
-                        daemon.as_ref().map_or_else(
-                            || client_repo.git_dir().to_owned(),
-                            |d| std::path::PathBuf::from(format!("{}/", d.url)),
-                        ),
-                        tmp.path(),
-                    )?
-                    .fetch_only(gix::progress::Discard, &std::sync::atomic::AtomicBool::default())
-                    .await?
-                    .0;
+                    let source = if let Some(daemon) = &daemon {
+                        format!("{}/", daemon.url).into()
+                    } else {
+                        gix::path::into_bstr(client_repo.git_dir())?.into_owned()
+                    };
+                    let repo = gix::prepare_clone(source, tmp.path())?
+                        .fetch_only(gix::progress::Discard, &|| false)
+                        .await?
+                        .0;
+                    assert_eq!(
+                        repo.find_reference("refs/remotes/origin/HEAD")?
+                            .target()
+                            .try_name()
+                            .map(gix::refs::FullNameRef::as_bstr),
+                        Some(gix::bstr::BStr::new("refs/remotes/origin/b8")),
+                        "cloning records the advertised default as a symbolic tracking reference"
+                    );
+                    assert_eq!(
+                        repo.find_remote("origin")?
+                            .default_branch()?
+                            .as_ref()
+                            .map(gix::refs::FullName::as_bstr),
+                        Some(gix::bstr::BStr::new("refs/heads/b8")),
+                        "the default branch is available offline in blocking and async clones"
+                    );
                     (repo, tmp)
                 };
 
@@ -504,7 +542,7 @@ mod blocking_and_async_io {
                 let server_repo = remote::repo("multi_round/server");
                 let daemon = spawn_git_daemon_if_async(server_repo.workdir().expect("non-bare"))?;
                 let remote = into_daemon_remote_if_async(
-                    client_repo.remote_at(server_repo.workdir().expect("non-bare"))?,
+                    client_repo.remote_at(gix::path::into_bstr(server_repo.workdir().expect("non-bare"))?)?,
                     daemon.as_ref(),
                     None,
                 );
@@ -514,7 +552,7 @@ mod blocking_and_async_io {
                     .await?
                     .prepare_fetch(gix::progress::Discard, Default::default())
                     .await?
-                    .receive(gix::progress::Discard, &AtomicBool::default())
+                    .receive(gix::progress::Discard, &|| false)
                     .await?;
 
                 match changes.status {
@@ -537,6 +575,177 @@ mod blocking_and_async_io {
                     _ => unreachable!("We expect a pack for sure"),
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(all(unix, feature = "blocking-network-client"))]
+    fn shallow_file_sharing_matches_git() -> TestResult {
+        use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+
+        let mode = |path: &Path| -> std::io::Result<u32> { Ok(fs::metadata(path)?.permissions().mode() & 0o777) };
+        for umask in [0o022, 0o077] {
+            if !gix_testtools::run_with_umask(umask)? {
+                continue;
+            }
+            let fixture = gix_testtools::scripted_fixture_read_only_with_args(
+                "make_shared_repository_shallow_clones.sh",
+                [format!("{umask:04o}")],
+            )?;
+            let temp = TempDir::new()?;
+            for shared in ["group", "0640", "false"] {
+                // Cover the requested-depth lock and the lock acquired for unsolicited shallow boundaries.
+                for (source_name, request_depth) in [("base", true), ("base.shallow", false)] {
+                    let source = fixture.join(source_name);
+                    let git_path = fixture.join(format!("git-{shared}-{source_name}"));
+                    let mut prepare = gix::clone::PrepareFetch::new(
+                        gix::path::into_bstr(source)?,
+                        temp.path().join(format!("gix-{shared}-{source_name}")),
+                        gix::create::Kind::Bare,
+                        Default::default(),
+                        crate::restricted().config_overrides([format!("core.sharedRepository={shared}")]),
+                    )?;
+                    if request_depth {
+                        prepare = prepare.with_shallow(fetch::Shallow::DepthAtRemote(2.try_into()?));
+                    }
+                    let (repo, _) = prepare.fetch_only(progress::Discard, &|| false)?;
+                    let initial = if request_depth { "shallow.initial" } else { "shallow" };
+                    assert_eq!(
+                        mode(&repo.shallow_file()?)?,
+                        mode(&git_path.join(initial))?,
+                        "{source_name}: sharing={shared}, umask={umask:o} follows Git for initial boundaries"
+                    );
+                    if request_depth {
+                        repo.head()?
+                            .into_remote(Fetch)
+                            .expect("clone configures its origin")?
+                            .with_refspecs(Some("HEAD"), Fetch)?
+                            .connect(Fetch)?
+                            .prepare_fetch(progress::Discard, Default::default())?
+                            .with_shallow(fetch::Shallow::Deepen(1))
+                            .receive(progress::Discard, &|| false)?;
+                        assert_eq!(
+                            mode(&repo.shallow_file()?)?,
+                            mode(&git_path.join("shallow"))?,
+                            "sharing={shared}, umask={umask:o}: updated shallow boundaries retain Git's sharing policy"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[bisync::bisync]
+    #[cfg_attr(feature = "blocking-network-client", test)]
+    #[cfg_attr(feature = "async-network-client-async-std", async_std::test)]
+    async fn ordinary_fetch_rejects_a_shallow_file_override() -> TestResult {
+        #[cfg(feature = "blocking-network-client")]
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let daemon = spawn_git_daemon_if_async(repo_path("clone-as-base-with-changes"))?;
+        let (mut repo, _tmp) = try_repo_rw("two-origins")?;
+        for path in [
+            "alternate-shallow",
+            #[cfg(unix)]
+            "/dev/null",
+        ] {
+            repo.config_snapshot_mut()
+                .set_value(&gix::config::tree::gitoxide::Core::SHALLOW_FILE, path)?;
+            let err = into_daemon_remote_if_async(repo.find_remote("changes-on-top-of-origin")?, daemon.as_ref(), None)
+                .connect(Fetch)
+                .await?
+                .prepare_fetch(progress::Discard, Default::default())
+                .await?
+                .receive(progress::Discard, &|| false)
+                .await
+                .map(|_| ())
+                .expect_err("even a fetch that doesn't request a shallow change rejects the override");
+            assert!(err.is_unsupported(), "{path}: an override is unsupported in fetch");
+            assert_eq!(
+                err.to_string(),
+                "Fetching with a shallow-file override is not supported; unset GIT_SHALLOW_FILE or gitoxide.core.shallowFile",
+                "{path}: the error explains how to proceed"
+            );
+        }
+        Ok(())
+    }
+
+    #[bisync::bisync]
+    #[cfg_attr(feature = "blocking-network-client", test)]
+    #[cfg_attr(feature = "async-network-client-async-std", async_std::test)]
+    async fn ordinary_fetch_requires_local_history_at_remote_shallow_boundaries() -> TestResult {
+        #[cfg(feature = "blocking-network-client")]
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let fixture = gix_testtools::scripted_fixture_read_only("make_fetch_from_shallow_remote.sh")?;
+        let shallow_tip_commit_id = gix::open_opts(fixture.join("shallow"), crate::restricted())?
+            .head_id()?
+            .detach();
+        let daemon = spawn_git_daemon_if_async(&fixture)?;
+        let temp = TempDir::new()?;
+        for version in ["1", "2"] {
+            let mut repo = gix::ThreadSafeRepository::init_opts(
+                temp.path().join(version),
+                gix::create::Kind::WithWorktree,
+                gix::create::Options {
+                    object_hash: Some(shallow_tip_commit_id.kind()),
+                    ..Default::default()
+                },
+                crate::restricted(),
+            )?
+            .to_thread_local();
+            repo.config_snapshot_mut().set_value(&Protocol::VERSION, version)?;
+            let remote = |name| -> Result<_> {
+                Ok(into_daemon_remote_if_async(
+                    repo.remote_at(gix::path::into_bstr(fixture.join(name))?)?
+                        .with_refspecs(Some("HEAD:refs/remotes/origin/main"), Fetch)?
+                        .with_fetch_tags(fetch::Tags::None),
+                    daemon.as_ref(),
+                    Some(name),
+                ))
+            };
+            let result = remote("shallow")?
+                .connect(Fetch)
+                .await?
+                .prepare_fetch(progress::Discard, Default::default())
+                .await?
+                .receive(progress::Discard, &|| false)
+                .await;
+            let err = result.expect_err("an ordinary fetch cannot establish a shallow boundary");
+            assert!(err.is_validation(), "protocol v{version}: {err:#}");
+            assert_eq!(
+                err.to_string(),
+                "The remote requires changing shallow boundaries, but no change was requested",
+                "protocol v{version} fails because a different boundary would be needed"
+            );
+            assert!(
+                !repo.is_shallow()?,
+                "protocol v{version} leaves the repository complete"
+            );
+            assert!(
+                repo.try_find_reference("refs/remotes/origin/main")?.is_none(),
+                "protocol v{version} leaves refs that require a new boundary untouched"
+            );
+
+            for source in ["full", "shallow"] {
+                remote(source)?
+                    .connect(Fetch)
+                    .await?
+                    .prepare_fetch(progress::Discard, Default::default())
+                    .await?
+                    .receive(progress::Discard, &|| false)
+                    .await?;
+            }
+            assert_eq!(
+                repo.find_reference("refs/remotes/origin/main")?.id(),
+                shallow_tip_commit_id,
+                "protocol v{version} fetches new commits once their ancestry is present locally"
+            );
+            assert!(!repo.is_shallow()?, "protocol v{version} keeps the full local history");
         }
         Ok(())
     }
@@ -570,7 +779,7 @@ mod blocking_and_async_io {
             .prepare_fetch(gix::progress::Discard, Default::default())
             .await?
             .with_shallow(fetch::Shallow::Deepen(0))
-            .receive(gix::progress::Discard, &AtomicBool::default())
+            .receive(gix::progress::Discard, &|| false)
             .await?;
 
         assert!(
@@ -621,7 +830,7 @@ mod blocking_and_async_io {
             .prepare_fetch(gix::progress::Discard, Default::default())
             .await?
             .with_shallow(fetch::Shallow::Deepen(1))
-            .receive(gix::progress::Discard, &AtomicBool::default())
+            .receive(gix::progress::Discard, &|| false)
             .await?;
 
         assert!(
@@ -706,7 +915,7 @@ mod blocking_and_async_io {
                         .await?
                         .prepare_fetch(gix::progress::Discard, Default::default())
                         .await?
-                        .receive(gix::progress::Discard, &AtomicBool::default())
+                        .receive(gix::progress::Discard, &|| false)
                         .await?;
 
                     match res.status {
@@ -762,7 +971,7 @@ mod blocking_and_async_io {
                 .await?
                 .prepare_fetch(gix::progress::Discard, Default::default())
                 .await?
-                .receive(gix::progress::Discard, &AtomicBool::default())
+                .receive(gix::progress::Discard, &|| false)
                 .await?;
 
             match res.status {
@@ -835,7 +1044,7 @@ mod blocking_and_async_io {
             .await?
             .prepare_fetch(gix::progress::Discard, Default::default())
             .await?
-            .receive(gix::progress::Discard, &AtomicBool::default())
+            .receive(gix::progress::Discard, &|| false)
             .await
             .unwrap_err();
 
@@ -885,7 +1094,7 @@ mod blocking_and_async_io {
                     .await?
                     .prepare_fetch(progress::Discard, Default::default())
                     .await?
-                    .receive(progress::Discard, &AtomicBool::default())
+                    .receive(progress::Discard, &|| false)
                     .await?;
                 assert!(matches!(
                     outcome.status,
@@ -907,7 +1116,7 @@ mod blocking_and_async_io {
                     .prepare_fetch(progress::Discard, Default::default())
                     .await?
                     .with_dry_run(dry_run)
-                    .receive(progress::Discard, &AtomicBool::default())
+                    .receive(progress::Discard, &|| false)
                     .await?;
                 let refs = match outcome.status {
                     fetch::Status::Change {

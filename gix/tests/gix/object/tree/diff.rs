@@ -1,7 +1,10 @@
 use gix_testtools::TestResult;
 
 use gix::object::{blob::diff::lines, tree::diff::Change};
-use gix_object::{bstr::ByteSlice, tree::EntryKind};
+use gix_object::{
+    bstr::{BStr, ByteSlice},
+    tree::EntryKind,
+};
 
 use crate::named_repo;
 
@@ -62,10 +65,8 @@ fn changes_against_tree_modified() -> TestResult {
                     assert_eq!(lines.len(), 1);
                     assert_eq!(
                         lines[0],
-                        expected_data.as_bytes()[expected_previous_data.len()..]
-                            .as_bstr()
-                            .trim(),
-                        "diffed lines don't have newlines anymore"
+                        expected_data.as_bytes()[expected_previous_data.len()..].as_bstr(),
+                        "diffed lines retain their terminators"
                     );
                 }
                 lines::Change::Modification { .. } => unreachable!("there was no modification"),
@@ -146,6 +147,149 @@ fn changes_against_tree_modified() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn line_ending_edits_match_git_numstat_and_retain_blob_bytes() -> TestResult {
+    use std::fmt::Write;
+
+    fn changed_lines(data: &[u8]) -> Vec<&BStr> {
+        data.lines_with_terminator().skip(1).map(ByteSlice::as_bstr).collect()
+    }
+
+    let repo = named_repo("make_line_ending_diff_repo.sh")?;
+    let from = repo.rev_parse_single("HEAD^")?.object()?.peel_to_tree()?;
+    let to = repo.head_tree()?;
+    let git_numstat = std::fs::read_to_string(repo.git_dir().join("line-endings.numstat"))?;
+    let mut numstat = String::new();
+    let mut cache = repo.diff_resource_cache(gix_diff::blob::pipeline::Mode::ToGit, Default::default())?;
+
+    from.changes()?.for_each_to_obtain_tree(&to, |change| {
+        let Change::Modification { previous_id, id, .. } = &change else {
+            unreachable!("the fixture only modifies existing files");
+        };
+        let old = previous_id.object()?;
+        let new = id.object()?;
+        let old_lines = changed_lines(&old.data);
+        let new_lines = changed_lines(&new.data);
+        let mut diff = change.diff(&mut cache)?;
+        let counts = diff.line_counts()?.expect("both sides are text");
+        writeln!(
+            numstat,
+            "{}\t{}\t{}",
+            counts.insertions,
+            counts.removals,
+            change.location()
+        )
+        .expect("writing to a String is infallible");
+        let mut hunks = 0;
+        diff.lines(|hunk| {
+            let lines::Change::Modification {
+                lines_before,
+                lines_after,
+            } = hunk
+            else {
+                unreachable!("Git reports a replacement for {}", change.location());
+            };
+            assert_eq!(lines_before, old_lines, "removed bytes for {}", change.location());
+            assert_eq!(lines_after, new_lines, "inserted bytes for {}", change.location());
+            hunks += 1;
+            Ok(())
+        })?;
+        assert_eq!(hunks, 1, "the edit in {} occupies one hunk", change.location());
+
+        let mut diff = diff.strip_line_terminators(true);
+        let expected_insertions = u32::from(change.location() == "append-after-unterminated");
+        let stripped_counts = diff.line_counts()?.expect("both sides are text");
+        assert_eq!(
+            (stripped_counts.insertions, stripped_counts.removals),
+            (expected_insertions, 0),
+            "only content edits count when stripping terminators from {}",
+            change.location()
+        );
+        let mut stripped_insertions = 0;
+        diff.lines(|hunk| {
+            let lines::Change::Addition { lines } = hunk else {
+                panic!(
+                    "stripping terminators leaves no replacement or deletion in {}",
+                    change.location()
+                );
+            };
+            assert_eq!(lines, [b"c".as_bstr()], "the added line has no terminator");
+            stripped_insertions += 1;
+            Ok(())
+        })?;
+        assert_eq!(
+            stripped_insertions,
+            expected_insertions,
+            "callbacks report only content edits in {}",
+            change.location()
+        );
+        assert_eq!(
+            diff.strip_line_terminators(false)
+                .line_counts()?
+                .expect("both sides are text"),
+            counts,
+            "disabling stripping restores the default counts for {}",
+            change.location()
+        );
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
+    assert_eq!(numstat, git_numstat, "line-ending edit counts match Git");
+    Ok(())
+}
+
+#[test]
+fn histogram_line_counts_match_git_numstat() -> TestResult {
+    let Some(fixture) =
+        gix_testtools::scripted_fixture_read_only_with_git_version("make_histogram_rediff_repo.sh", |version| {
+            version >= (2, 54, 0)
+        })?
+    else {
+        return Ok(());
+    };
+    let repo = gix::open_opts(fixture, gix::open::Options::isolated())?;
+    let from = repo.rev_parse_single("HEAD^")?.object()?.peel_to_tree()?;
+    let to = repo.head_tree()?;
+    let numstat = std::fs::read_to_string(repo.git_dir().join("histogram.numstat"))?;
+    let mut fields = numstat.split('\t');
+    let expected = (
+        fields.next().expect("Git numstat includes insertions").parse::<u32>()?,
+        fields.next().expect("Git numstat includes removals").parse::<u32>()?,
+    );
+    assert_eq!(expected, (2, 2), "Git re-diffs the shifted group in this fixture");
+
+    let mut cache = repo.diff_resource_cache(gix_diff::blob::pipeline::Mode::ToGit, Default::default())?;
+    let mut checked = false;
+    from.changes()?.for_each_to_obtain_tree(&to, |change| {
+        let mut diff = change.diff(&mut cache)?;
+        let mut emitted = (0, 0);
+        diff.lines(|hunk| {
+            match hunk {
+                lines::Change::Addition { lines } => emitted.0 += lines.len() as u32,
+                lines::Change::Deletion { lines } => emitted.1 += lines.len() as u32,
+                lines::Change::Modification {
+                    lines_before,
+                    lines_after,
+                } => {
+                    emitted.0 += lines_after.len() as u32;
+                    emitted.1 += lines_before.len() as u32;
+                }
+            }
+            Ok(())
+        })?;
+        assert_eq!(emitted, expected, "emitted histogram hunks match Git's numstat");
+        let counts = diff.line_counts()?.expect("the modified file is text");
+        assert_eq!(
+            (counts.insertions, counts.removals),
+            expected,
+            "histogram statistics count edits in the emitted hunks"
+        );
+        checked = true;
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
+    assert!(checked, "the modified file produced a diff");
+    Ok(())
+}
+
 mod track_rewrites {
     use gix_testtools::TestResult;
     use std::collections::HashMap;
@@ -162,15 +306,14 @@ mod track_rewrites {
     use crate::{object::tree::diff::tree_named, util::named_subrepo_opts};
 
     #[test]
-    fn jj_realistic_needs_to_be_more_clever() -> TestResult {
-        // The test case only works (and is only needed) for SHA-1.
-        // Ideally this can be ported to SHA-256 once rename tracking is par with Git.
+    fn jj_realistic_renames() -> TestResult {
+        // The fixture reconstructs trees containing SHA-1 object IDs.
         if gix_testtools::object_hash() == gix::hash::Kind::Sha256 {
             return Ok(());
         }
         let repo = named_subrepo_opts("make_diff_repos.sh", "jj-trackcopy-1", gix::open::Options::isolated())?;
 
-        let mut expected = HashMap::<&BStr, (&BStr, u32)>::new();
+        let mut expected = HashMap::<&BStr, (&BStr, u8)>::new();
         expected.insert(
             "cli/src/commands/file/chmod.rs".into(),
             ("cli/src/commands/chmod.rs".into(), 90),
@@ -207,13 +350,12 @@ mod track_rewrites {
             .for_each_to_obtain_tree(&to, |change| {
                 if let Change::Rewrite {
                     source_location,
-                    diff: Some(diff),
+                    similarity: Some(similarity),
                     location,
                     ..
                 } = change
                 {
-                    // Round to percentage points to avoid floating point error.
-                    let similarity = (diff.similarity * 100.0) as u32;
+                    let similarity = similarity.percentage();
                     let v = expected.remove(location);
                     assert_eq!(v, Some((source_location, similarity)));
                 }
@@ -223,8 +365,8 @@ mod track_rewrites {
         assert_eq!(expected, HashMap::new());
         let out = out.expect("tracking enabled");
         assert_eq!(
-            out.num_similarity_checks, 23,
-            "this probably increases once the algorithm improves"
+            out.num_similarity_checks, 85,
+            "Git's exhaustive rename and copy matching considers competing candidates"
         );
         assert_eq!(
             out.num_similarity_checks_skipped_for_rename_tracking_due_to_limit, 0,
@@ -247,18 +389,34 @@ mod track_rewrites {
         insta::assert_debug_snapshot!(actual, @r#"
         [
             Rewrite {
+                source_location: "cli/src/commands/chmod.rs",
+                source_entry_mode: EntryMode(0o100644),
+                source_relation: None,
+                source_id: Sha1(8f55dec5b81779d23539fa7146d713cc42df70f4),
+                similarity: Some(
+                    Similarity(
+                        54363,
+                    ),
+                ),
+                entry_mode: EntryMode(0o100644),
+                id: Sha1(94f78deb408d181ccea9da574d0e45ac32a98092),
+                location: "cli/src/commands/file/chmod.rs",
+                relation: Some(
+                    ChildOfParent(
+                        1,
+                    ),
+                ),
+                copy: false,
+            },
+            Rewrite {
                 source_location: "cli/src/commands/cat.rs",
                 source_entry_mode: EntryMode(0o100644),
                 source_relation: None,
                 source_id: Sha1(f09e8b0e6bf963d8d6d5b578fea48ff4c9b723fb),
-                diff: Some(
-                    DiffLineStats {
-                        removals: 3,
-                        insertions: 20,
-                        before: 131,
-                        after: 148,
-                        similarity: 0.900421,
-                    },
+                similarity: Some(
+                    Similarity(
+                        54025,
+                    ),
                 ),
                 entry_mode: EntryMode(0o100644),
                 id: Sha1(081093be2ba0d2be62d14363f43859355bee2aa2),
@@ -271,38 +429,14 @@ mod track_rewrites {
                 copy: false,
             },
             Rewrite {
-                source_location: "cli/tests/test_cat_command.rs",
-                source_entry_mode: EntryMode(0o100644),
-                source_relation: None,
-                source_id: Sha1(8c80364c37b7fc364778efb4214575536e6a1df4),
-                diff: Some(
-                    DiffLineStats {
-                        removals: 17,
-                        insertions: 12,
-                        before: 123,
-                        after: 118,
-                        similarity: 0.77923656,
-                    },
-                ),
-                entry_mode: EntryMode(0o100644),
-                id: Sha1(45bb2cf6b7fa96a39c95301f619ca3e4cc3eb0f3),
-                location: "cli/tests/test_file_print_command.rs",
-                relation: None,
-                copy: false,
-            },
-            Rewrite {
                 source_location: "cli/tests/test_chmod_command.rs",
                 source_entry_mode: EntryMode(0o100644),
                 source_relation: None,
                 source_id: Sha1(c24ae8e04f53b84e09838d232b3e8c0167ccc010),
-                diff: Some(
-                    DiffLineStats {
-                        removals: 13,
-                        insertions: 19,
-                        before: 244,
-                        after: 250,
-                        similarity: 0.88720536,
-                    },
+                similarity: Some(
+                    Similarity(
+                        53262,
+                    ),
                 ),
                 entry_mode: EntryMode(0o100644),
                 id: Sha1(8defe631bc82bf35a53cd25083f85664516f412f),
@@ -311,27 +445,19 @@ mod track_rewrites {
                 copy: false,
             },
             Rewrite {
-                source_location: "cli/src/commands/chmod.rs",
+                source_location: "cli/tests/test_cat_command.rs",
                 source_entry_mode: EntryMode(0o100644),
                 source_relation: None,
-                source_id: Sha1(8f55dec5b81779d23539fa7146d713cc42df70f4),
-                diff: Some(
-                    DiffLineStats {
-                        removals: 0,
-                        insertions: 17,
-                        before: 124,
-                        after: 141,
-                        similarity: 0.9060576,
-                    },
-                ),
-                entry_mode: EntryMode(0o100644),
-                id: Sha1(94f78deb408d181ccea9da574d0e45ac32a98092),
-                location: "cli/src/commands/file/chmod.rs",
-                relation: Some(
-                    ChildOfParent(
-                        1,
+                source_id: Sha1(8c80364c37b7fc364778efb4214575536e6a1df4),
+                similarity: Some(
+                    Similarity(
+                        46754,
                     ),
                 ),
+                entry_mode: EntryMode(0o100644),
+                id: Sha1(45bb2cf6b7fa96a39c95301f619ca3e4cc3eb0f3),
+                location: "cli/tests/test_file_print_command.rs",
+                relation: None,
                 copy: false,
             },
             Modification {
@@ -463,206 +589,6 @@ mod track_rewrites {
         insta::assert_debug_snapshot!(actual, @r#"
         [
             Rewrite {
-                source_location: "cli",
-                source_entry_mode: EntryMode(0o40000),
-                source_relation: Some(
-                    Parent(
-                        2,
-                    ),
-                ),
-                source_id: Sha1(f203064a6a81df47498fb415a2064a8ec568ed67),
-                diff: None,
-                entry_mode: EntryMode(0o40000),
-                id: Sha1(f203064a6a81df47498fb415a2064a8ec568ed67),
-                location: "c",
-                relation: Some(
-                    Parent(
-                        1,
-                    ),
-                ),
-                copy: false,
-            },
-            Rewrite {
-                source_location: "cli/src/commands/file/print.rs",
-                source_entry_mode: EntryMode(0o100644),
-                source_relation: Some(
-                    ChildOfParent(
-                        2,
-                    ),
-                ),
-                source_id: Sha1(081093be2ba0d2be62d14363f43859355bee2aa2),
-                diff: None,
-                entry_mode: EntryMode(0o100644),
-                id: Sha1(081093be2ba0d2be62d14363f43859355bee2aa2),
-                location: "c/src/commands/file/print.rs",
-                relation: Some(
-                    ChildOfParent(
-                        1,
-                    ),
-                ),
-                copy: false,
-            },
-            Rewrite {
-                source_location: "cli/src/commands/file",
-                source_entry_mode: EntryMode(0o40000),
-                source_relation: Some(
-                    ChildOfParent(
-                        2,
-                    ),
-                ),
-                source_id: Sha1(0f3bc154b577b84fb5ce31383e25acc99c2f24a5),
-                diff: None,
-                entry_mode: EntryMode(0o40000),
-                id: Sha1(0f3bc154b577b84fb5ce31383e25acc99c2f24a5),
-                location: "c/src/commands/file",
-                relation: Some(
-                    ChildOfParent(
-                        1,
-                    ),
-                ),
-                copy: false,
-            },
-            Rewrite {
-                source_location: "cli/tests",
-                source_entry_mode: EntryMode(0o40000),
-                source_relation: Some(
-                    ChildOfParent(
-                        2,
-                    ),
-                ),
-                source_id: Sha1(17be3b367831653883a36a2f2a8dea418b8d96b7),
-                diff: None,
-                entry_mode: EntryMode(0o40000),
-                id: Sha1(17be3b367831653883a36a2f2a8dea418b8d96b7),
-                location: "c/tests",
-                relation: Some(
-                    ChildOfParent(
-                        1,
-                    ),
-                ),
-                copy: false,
-            },
-            Rewrite {
-                source_location: "cli/tests/test_immutable_commits.rs",
-                source_entry_mode: EntryMode(0o100644),
-                source_relation: Some(
-                    ChildOfParent(
-                        2,
-                    ),
-                ),
-                source_id: Sha1(3d7598b4e4c570eef701f40853ef3e3b0fb224f7),
-                diff: None,
-                entry_mode: EntryMode(0o100644),
-                id: Sha1(3d7598b4e4c570eef701f40853ef3e3b0fb224f7),
-                location: "c/tests/test_immutable_commits.rs",
-                relation: Some(
-                    ChildOfParent(
-                        1,
-                    ),
-                ),
-                copy: false,
-            },
-            Rewrite {
-                source_location: "cli/tests/test_file_print_command.rs",
-                source_entry_mode: EntryMode(0o100644),
-                source_relation: Some(
-                    ChildOfParent(
-                        2,
-                    ),
-                ),
-                source_id: Sha1(45bb2cf6b7fa96a39c95301f619ca3e4cc3eb0f3),
-                diff: None,
-                entry_mode: EntryMode(0o100644),
-                id: Sha1(45bb2cf6b7fa96a39c95301f619ca3e4cc3eb0f3),
-                location: "c/tests/test_file_print_command.rs",
-                relation: Some(
-                    ChildOfParent(
-                        1,
-                    ),
-                ),
-                copy: false,
-            },
-            Rewrite {
-                source_location: "cli/tests/runner.rs",
-                source_entry_mode: EntryMode(0o100644),
-                source_relation: Some(
-                    ChildOfParent(
-                        2,
-                    ),
-                ),
-                source_id: Sha1(5253f0ff160e8b7001a7bd271ca4a07968ff81a3),
-                diff: None,
-                entry_mode: EntryMode(0o100644),
-                id: Sha1(5253f0ff160e8b7001a7bd271ca4a07968ff81a3),
-                location: "c/tests/runner.rs",
-                relation: Some(
-                    ChildOfParent(
-                        1,
-                    ),
-                ),
-                copy: false,
-            },
-            Rewrite {
-                source_location: "cli/src",
-                source_entry_mode: EntryMode(0o40000),
-                source_relation: Some(
-                    ChildOfParent(
-                        2,
-                    ),
-                ),
-                source_id: Sha1(80e5b08f25f75c2050afbcb794e8434f4cf082f1),
-                diff: None,
-                entry_mode: EntryMode(0o40000),
-                id: Sha1(80e5b08f25f75c2050afbcb794e8434f4cf082f1),
-                location: "c/src",
-                relation: Some(
-                    ChildOfParent(
-                        1,
-                    ),
-                ),
-                copy: false,
-            },
-            Rewrite {
-                source_location: "cli/tests/test_file_chmod_command.rs",
-                source_entry_mode: EntryMode(0o100644),
-                source_relation: Some(
-                    ChildOfParent(
-                        2,
-                    ),
-                ),
-                source_id: Sha1(8defe631bc82bf35a53cd25083f85664516f412f),
-                diff: None,
-                entry_mode: EntryMode(0o100644),
-                id: Sha1(8defe631bc82bf35a53cd25083f85664516f412f),
-                location: "c/tests/test_file_chmod_command.rs",
-                relation: Some(
-                    ChildOfParent(
-                        1,
-                    ),
-                ),
-                copy: false,
-            },
-            Rewrite {
-                source_location: "cli/tests/cli-reference@.md.snap",
-                source_entry_mode: EntryMode(0o100644),
-                source_relation: Some(
-                    ChildOfParent(
-                        2,
-                    ),
-                ),
-                source_id: Sha1(92853cde19b20cadd74113ea3566c87d4def591b),
-                diff: None,
-                entry_mode: EntryMode(0o100644),
-                id: Sha1(92853cde19b20cadd74113ea3566c87d4def591b),
-                location: "c/tests/cli-reference@.md.snap",
-                relation: Some(
-                    ChildOfParent(
-                        1,
-                    ),
-                ),
-                copy: false,
-            },
-            Rewrite {
                 source_location: "cli/src/commands/file/chmod.rs",
                 source_entry_mode: EntryMode(0o100644),
                 source_relation: Some(
@@ -671,90 +597,10 @@ mod track_rewrites {
                     ),
                 ),
                 source_id: Sha1(94f78deb408d181ccea9da574d0e45ac32a98092),
-                diff: None,
+                similarity: None,
                 entry_mode: EntryMode(0o100644),
                 id: Sha1(94f78deb408d181ccea9da574d0e45ac32a98092),
                 location: "c/src/commands/file/chmod.rs",
-                relation: Some(
-                    ChildOfParent(
-                        1,
-                    ),
-                ),
-                copy: false,
-            },
-            Rewrite {
-                source_location: "cli/tests/test_new_command.rs",
-                source_entry_mode: EntryMode(0o100644),
-                source_relation: Some(
-                    ChildOfParent(
-                        2,
-                    ),
-                ),
-                source_id: Sha1(a03b50a8a9c23c68d641b51b7c887ea088cd0d2b),
-                diff: None,
-                entry_mode: EntryMode(0o100644),
-                id: Sha1(a03b50a8a9c23c68d641b51b7c887ea088cd0d2b),
-                location: "c/tests/test_new_command.rs",
-                relation: Some(
-                    ChildOfParent(
-                        1,
-                    ),
-                ),
-                copy: false,
-            },
-            Rewrite {
-                source_location: "cli/tests/test_global_opts.rs",
-                source_entry_mode: EntryMode(0o100644),
-                source_relation: Some(
-                    ChildOfParent(
-                        2,
-                    ),
-                ),
-                source_id: Sha1(a0c0340e495fa759c0b705dd46cee322aa0d80c8),
-                diff: None,
-                entry_mode: EntryMode(0o100644),
-                id: Sha1(a0c0340e495fa759c0b705dd46cee322aa0d80c8),
-                location: "c/tests/test_global_opts.rs",
-                relation: Some(
-                    ChildOfParent(
-                        1,
-                    ),
-                ),
-                copy: false,
-            },
-            Rewrite {
-                source_location: "cli/tests/test_move_command.rs",
-                source_entry_mode: EntryMode(0o100644),
-                source_relation: Some(
-                    ChildOfParent(
-                        2,
-                    ),
-                ),
-                source_id: Sha1(ac9ad5761637cd731abe1bf4a075fedda7bfc61f),
-                diff: None,
-                entry_mode: EntryMode(0o100644),
-                id: Sha1(ac9ad5761637cd731abe1bf4a075fedda7bfc61f),
-                location: "c/tests/test_move_command.rs",
-                relation: Some(
-                    ChildOfParent(
-                        1,
-                    ),
-                ),
-                copy: false,
-            },
-            Rewrite {
-                source_location: "cli/tests/test_unsquash_command.rs",
-                source_entry_mode: EntryMode(0o100644),
-                source_relation: Some(
-                    ChildOfParent(
-                        2,
-                    ),
-                ),
-                source_id: Sha1(b8b29cc0ca0176fafaa97c7421a10ed116bcba8a),
-                diff: None,
-                entry_mode: EntryMode(0o100644),
-                id: Sha1(b8b29cc0ca0176fafaa97c7421a10ed116bcba8a),
-                location: "c/tests/test_unsquash_command.rs",
                 relation: Some(
                     ChildOfParent(
                         1,
@@ -771,7 +617,7 @@ mod track_rewrites {
                     ),
                 ),
                 source_id: Sha1(d67f782327ea286136b8532eaf9a509806a87e83),
-                diff: None,
+                similarity: None,
                 entry_mode: EntryMode(0o100644),
                 id: Sha1(d67f782327ea286136b8532eaf9a509806a87e83),
                 location: "c/src/commands/file/mod.rs",
@@ -783,18 +629,18 @@ mod track_rewrites {
                 copy: false,
             },
             Rewrite {
-                source_location: "cli/tests/test_fix_command.rs",
+                source_location: "cli/src/commands/file/print.rs",
                 source_entry_mode: EntryMode(0o100644),
                 source_relation: Some(
                     ChildOfParent(
                         2,
                     ),
                 ),
-                source_id: Sha1(e0baefc79038fed0bcf56f2d8c3588a26d5bf985),
-                diff: None,
+                source_id: Sha1(081093be2ba0d2be62d14363f43859355bee2aa2),
+                similarity: None,
                 entry_mode: EntryMode(0o100644),
-                id: Sha1(e0baefc79038fed0bcf56f2d8c3588a26d5bf985),
-                location: "c/tests/test_fix_command.rs",
+                id: Sha1(081093be2ba0d2be62d14363f43859355bee2aa2),
+                location: "c/src/commands/file/print.rs",
                 relation: Some(
                     ChildOfParent(
                         1,
@@ -811,7 +657,7 @@ mod track_rewrites {
                     ),
                 ),
                 source_id: Sha1(e3a9ec4524d27aa7035a38fd7c5db414809623c4),
-                diff: None,
+                similarity: None,
                 entry_mode: EntryMode(0o100644),
                 id: Sha1(e3a9ec4524d27aa7035a38fd7c5db414809623c4),
                 location: "c/src/commands/mod.rs",
@@ -823,18 +669,38 @@ mod track_rewrites {
                 copy: false,
             },
             Rewrite {
-                source_location: "cli/src/commands",
-                source_entry_mode: EntryMode(0o40000),
+                source_location: "cli/tests/cli-reference@.md.snap",
+                source_entry_mode: EntryMode(0o100644),
                 source_relation: Some(
                     ChildOfParent(
                         2,
                     ),
                 ),
-                source_id: Sha1(f414de88468352d59c129d0e7686fb1e1f387929),
-                diff: None,
-                entry_mode: EntryMode(0o40000),
-                id: Sha1(f414de88468352d59c129d0e7686fb1e1f387929),
-                location: "c/src/commands",
+                source_id: Sha1(92853cde19b20cadd74113ea3566c87d4def591b),
+                similarity: None,
+                entry_mode: EntryMode(0o100644),
+                id: Sha1(92853cde19b20cadd74113ea3566c87d4def591b),
+                location: "c/tests/cli-reference@.md.snap",
+                relation: Some(
+                    ChildOfParent(
+                        1,
+                    ),
+                ),
+                copy: false,
+            },
+            Rewrite {
+                source_location: "cli/tests/runner.rs",
+                source_entry_mode: EntryMode(0o100644),
+                source_relation: Some(
+                    ChildOfParent(
+                        2,
+                    ),
+                ),
+                source_id: Sha1(5253f0ff160e8b7001a7bd271ca4a07968ff81a3),
+                similarity: None,
+                entry_mode: EntryMode(0o100644),
+                id: Sha1(5253f0ff160e8b7001a7bd271ca4a07968ff81a3),
+                location: "c/tests/runner.rs",
                 relation: Some(
                     ChildOfParent(
                         1,
@@ -851,7 +717,7 @@ mod track_rewrites {
                     ),
                 ),
                 source_id: Sha1(f644e4c8dd0be6fbe5493b172ce10839bcd9e25c),
-                diff: None,
+                similarity: None,
                 entry_mode: EntryMode(0o100644),
                 id: Sha1(f644e4c8dd0be6fbe5493b172ce10839bcd9e25c),
                 location: "c/tests/test_acls.rs",
@@ -871,10 +737,150 @@ mod track_rewrites {
                     ),
                 ),
                 source_id: Sha1(fd57f61e92d4d49b4920c08c3522c066cb03ecd2),
-                diff: None,
+                similarity: None,
                 entry_mode: EntryMode(0o100644),
                 id: Sha1(fd57f61e92d4d49b4920c08c3522c066cb03ecd2),
                 location: "c/tests/test_diffedit_command.rs",
+                relation: Some(
+                    ChildOfParent(
+                        1,
+                    ),
+                ),
+                copy: false,
+            },
+            Rewrite {
+                source_location: "cli/tests/test_file_chmod_command.rs",
+                source_entry_mode: EntryMode(0o100644),
+                source_relation: Some(
+                    ChildOfParent(
+                        2,
+                    ),
+                ),
+                source_id: Sha1(8defe631bc82bf35a53cd25083f85664516f412f),
+                similarity: None,
+                entry_mode: EntryMode(0o100644),
+                id: Sha1(8defe631bc82bf35a53cd25083f85664516f412f),
+                location: "c/tests/test_file_chmod_command.rs",
+                relation: Some(
+                    ChildOfParent(
+                        1,
+                    ),
+                ),
+                copy: false,
+            },
+            Rewrite {
+                source_location: "cli/tests/test_file_print_command.rs",
+                source_entry_mode: EntryMode(0o100644),
+                source_relation: Some(
+                    ChildOfParent(
+                        2,
+                    ),
+                ),
+                source_id: Sha1(45bb2cf6b7fa96a39c95301f619ca3e4cc3eb0f3),
+                similarity: None,
+                entry_mode: EntryMode(0o100644),
+                id: Sha1(45bb2cf6b7fa96a39c95301f619ca3e4cc3eb0f3),
+                location: "c/tests/test_file_print_command.rs",
+                relation: Some(
+                    ChildOfParent(
+                        1,
+                    ),
+                ),
+                copy: false,
+            },
+            Rewrite {
+                source_location: "cli/tests/test_fix_command.rs",
+                source_entry_mode: EntryMode(0o100644),
+                source_relation: Some(
+                    ChildOfParent(
+                        2,
+                    ),
+                ),
+                source_id: Sha1(e0baefc79038fed0bcf56f2d8c3588a26d5bf985),
+                similarity: None,
+                entry_mode: EntryMode(0o100644),
+                id: Sha1(e0baefc79038fed0bcf56f2d8c3588a26d5bf985),
+                location: "c/tests/test_fix_command.rs",
+                relation: Some(
+                    ChildOfParent(
+                        1,
+                    ),
+                ),
+                copy: false,
+            },
+            Rewrite {
+                source_location: "cli/tests/test_global_opts.rs",
+                source_entry_mode: EntryMode(0o100644),
+                source_relation: Some(
+                    ChildOfParent(
+                        2,
+                    ),
+                ),
+                source_id: Sha1(a0c0340e495fa759c0b705dd46cee322aa0d80c8),
+                similarity: None,
+                entry_mode: EntryMode(0o100644),
+                id: Sha1(a0c0340e495fa759c0b705dd46cee322aa0d80c8),
+                location: "c/tests/test_global_opts.rs",
+                relation: Some(
+                    ChildOfParent(
+                        1,
+                    ),
+                ),
+                copy: false,
+            },
+            Rewrite {
+                source_location: "cli/tests/test_immutable_commits.rs",
+                source_entry_mode: EntryMode(0o100644),
+                source_relation: Some(
+                    ChildOfParent(
+                        2,
+                    ),
+                ),
+                source_id: Sha1(3d7598b4e4c570eef701f40853ef3e3b0fb224f7),
+                similarity: None,
+                entry_mode: EntryMode(0o100644),
+                id: Sha1(3d7598b4e4c570eef701f40853ef3e3b0fb224f7),
+                location: "c/tests/test_immutable_commits.rs",
+                relation: Some(
+                    ChildOfParent(
+                        1,
+                    ),
+                ),
+                copy: false,
+            },
+            Rewrite {
+                source_location: "cli/tests/test_move_command.rs",
+                source_entry_mode: EntryMode(0o100644),
+                source_relation: Some(
+                    ChildOfParent(
+                        2,
+                    ),
+                ),
+                source_id: Sha1(ac9ad5761637cd731abe1bf4a075fedda7bfc61f),
+                similarity: None,
+                entry_mode: EntryMode(0o100644),
+                id: Sha1(ac9ad5761637cd731abe1bf4a075fedda7bfc61f),
+                location: "c/tests/test_move_command.rs",
+                relation: Some(
+                    ChildOfParent(
+                        1,
+                    ),
+                ),
+                copy: false,
+            },
+            Rewrite {
+                source_location: "cli/tests/test_new_command.rs",
+                source_entry_mode: EntryMode(0o100644),
+                source_relation: Some(
+                    ChildOfParent(
+                        2,
+                    ),
+                ),
+                source_id: Sha1(a03b50a8a9c23c68d641b51b7c887ea088cd0d2b),
+                similarity: None,
+                entry_mode: EntryMode(0o100644),
+                id: Sha1(a03b50a8a9c23c68d641b51b7c887ea088cd0d2b),
+                location: "c/tests/test_new_command.rs",
                 relation: Some(
                     ChildOfParent(
                         1,
@@ -891,10 +897,130 @@ mod track_rewrites {
                     ),
                 ),
                 source_id: Sha1(ff1c247d4312adb5b372c6d9ff93fa71846ca527),
-                diff: None,
+                similarity: None,
                 entry_mode: EntryMode(0o100644),
                 id: Sha1(ff1c247d4312adb5b372c6d9ff93fa71846ca527),
                 location: "c/tests/test_squash_command.rs",
+                relation: Some(
+                    ChildOfParent(
+                        1,
+                    ),
+                ),
+                copy: false,
+            },
+            Rewrite {
+                source_location: "cli/tests/test_unsquash_command.rs",
+                source_entry_mode: EntryMode(0o100644),
+                source_relation: Some(
+                    ChildOfParent(
+                        2,
+                    ),
+                ),
+                source_id: Sha1(b8b29cc0ca0176fafaa97c7421a10ed116bcba8a),
+                similarity: None,
+                entry_mode: EntryMode(0o100644),
+                id: Sha1(b8b29cc0ca0176fafaa97c7421a10ed116bcba8a),
+                location: "c/tests/test_unsquash_command.rs",
+                relation: Some(
+                    ChildOfParent(
+                        1,
+                    ),
+                ),
+                copy: false,
+            },
+            Rewrite {
+                source_location: "cli",
+                source_entry_mode: EntryMode(0o40000),
+                source_relation: Some(
+                    Parent(
+                        2,
+                    ),
+                ),
+                source_id: Sha1(f203064a6a81df47498fb415a2064a8ec568ed67),
+                similarity: None,
+                entry_mode: EntryMode(0o40000),
+                id: Sha1(f203064a6a81df47498fb415a2064a8ec568ed67),
+                location: "c",
+                relation: Some(
+                    Parent(
+                        1,
+                    ),
+                ),
+                copy: false,
+            },
+            Rewrite {
+                source_location: "cli/src",
+                source_entry_mode: EntryMode(0o40000),
+                source_relation: Some(
+                    ChildOfParent(
+                        2,
+                    ),
+                ),
+                source_id: Sha1(80e5b08f25f75c2050afbcb794e8434f4cf082f1),
+                similarity: None,
+                entry_mode: EntryMode(0o40000),
+                id: Sha1(80e5b08f25f75c2050afbcb794e8434f4cf082f1),
+                location: "c/src",
+                relation: Some(
+                    ChildOfParent(
+                        1,
+                    ),
+                ),
+                copy: false,
+            },
+            Rewrite {
+                source_location: "cli/tests",
+                source_entry_mode: EntryMode(0o40000),
+                source_relation: Some(
+                    ChildOfParent(
+                        2,
+                    ),
+                ),
+                source_id: Sha1(17be3b367831653883a36a2f2a8dea418b8d96b7),
+                similarity: None,
+                entry_mode: EntryMode(0o40000),
+                id: Sha1(17be3b367831653883a36a2f2a8dea418b8d96b7),
+                location: "c/tests",
+                relation: Some(
+                    ChildOfParent(
+                        1,
+                    ),
+                ),
+                copy: false,
+            },
+            Rewrite {
+                source_location: "cli/src/commands",
+                source_entry_mode: EntryMode(0o40000),
+                source_relation: Some(
+                    ChildOfParent(
+                        2,
+                    ),
+                ),
+                source_id: Sha1(f414de88468352d59c129d0e7686fb1e1f387929),
+                similarity: None,
+                entry_mode: EntryMode(0o40000),
+                id: Sha1(f414de88468352d59c129d0e7686fb1e1f387929),
+                location: "c/src/commands",
+                relation: Some(
+                    ChildOfParent(
+                        1,
+                    ),
+                ),
+                copy: false,
+            },
+            Rewrite {
+                source_location: "cli/src/commands/file",
+                source_entry_mode: EntryMode(0o40000),
+                source_relation: Some(
+                    ChildOfParent(
+                        2,
+                    ),
+                ),
+                source_id: Sha1(0f3bc154b577b84fb5ce31383e25acc99c2f24a5),
+                similarity: None,
+                entry_mode: EntryMode(0o40000),
+                id: Sha1(0f3bc154b577b84fb5ce31383e25acc99c2f24a5),
+                location: "c/src/commands/file",
                 relation: Some(
                     ChildOfParent(
                         1,

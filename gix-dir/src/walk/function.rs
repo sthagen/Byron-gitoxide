@@ -5,7 +5,7 @@ use std::{
 };
 
 use bstr::{BStr, BString, ByteSlice};
-use gix_error::{OptionExt, ResultExt, bail};
+use gix_error::{OptionExt, ResultExt, bail, cancelled};
 
 use crate::{
     EntryRef, entry,
@@ -17,8 +17,7 @@ use crate::{
 /// * `worktree_root` - the top-most root of the worktree, which must be a prefix to `root`.
 ///     - If [`Options::precompose_unicode`] is enabled, this path must be precomposed.
 ///     - The starting point of the traversal (traversal root) is calculated from by doing `worktree_root + pathspec.common_prefix()`.
-///     - Note that if the traversal root leading to this directory or it itself is excluded, it will be provided to [`Delegate::emit()`]
-///       without further traversal.
+///     - A skipped traversal root or its ignored ancestor is considered for emission as a single entry.
 ///     - If [`Options::precompose_unicode`] is enabled, all involved paths must be precomposed.
 ///     - Must be contained in `worktree_root`.
 /// * `ctx` - everything needed to classify the paths seen during the traversal.
@@ -27,6 +26,11 @@ use crate::{
 /// Returns `(outcome, traversal_root)`, with the `traversal_root` actually being used for the traversal,
 /// useful to transform the paths returned for the user. It's always within the `worktree_root`, or the same,
 /// but is hard to guess due to additional logic affecting it.
+///
+/// Directory-open and iteration errors abort walks configured with [`Options::for_deletion`].
+/// Other walks skip the unreadable directory, retaining entries already seen and counting failures in
+/// [`Outcome::read_dir_errors`]. Path and error details are available through tracing.
+/// An unreadable directory and its ancestors won't be collapsed, even if no entries could be read.
 ///
 /// ### Performance Notes
 ///
@@ -91,17 +95,34 @@ pub fn walk(
                 root.display()
             );
         }
+        let mut entry_path = worktree_root.join(gix_path::from_bstr(buf.as_bstr())?);
         if options.precompose_unicode {
             buf = gix_path::into_bstr(gix_utils::str::precompose_path(gix_path::from_bstr(buf)?))?.into_owned();
         }
-        let _ = emit_entry(
-            Cow::Borrowed(buf.as_bstr()),
+        if delegate.should_interrupt() {
+            bail!(cancelled("Interrupted"));
+        }
+        if let Some(root_info) = readdir::inspect_skipped_ignored_directory(
+            &mut entry_path,
+            &mut buf,
             root_info,
-            None,
             options,
+            &mut ctx,
             &mut out,
             delegate,
-        );
+        )? {
+            let _ = emit_entry(
+                Cow::Borrowed(buf.as_bstr()),
+                root_info,
+                None,
+                options,
+                &mut out,
+                delegate,
+            )?;
+        }
+        if delegate.should_interrupt() {
+            bail!(cancelled("Interrupted"));
+        }
         return Ok((out, root.to_owned()));
     }
 
@@ -119,8 +140,10 @@ pub fn walk(
         &mut state,
     )?;
     if action.is_continue() {
-        state.emit_remaining(may_collapse, options, &mut out, delegate);
-        assert_eq!(state.on_hold.len(), 0, "BUG: after emission, on hold must be empty");
+        state.emit_remaining(may_collapse, options, &mut out, delegate)?;
+    }
+    if delegate.should_interrupt() {
+        bail!(cancelled("Interrupted"));
     }
     gix_trace::debug!(statistics = ?out);
     Ok((out, root.to_owned()))
@@ -189,7 +212,7 @@ pub(super) fn emit_entry(
     }: Options<'_>,
     out: &mut Outcome,
     delegate: &mut dyn Delegate,
-) -> Action {
+) -> Result<Action> {
     out.seen_entries += 1;
 
     if (!emit_empty_directories && info.property == Some(entry::Property::EmptyDirectory)
@@ -198,9 +221,12 @@ pub(super) fn emit_entry(
         || !emit_pruned
             && (info.status.is_pruned() || info.pathspec_match.is_none_or(|m| m == entry::PathspecMatch::Excluded))
     {
-        return std::ops::ControlFlow::Continue(());
+        return Ok(std::ops::ControlFlow::Continue(()));
     }
 
+    if delegate.should_interrupt() {
+        bail!(cancelled("Interrupted"));
+    }
     out.returned_entries += 1;
-    delegate.emit(EntryRef::from_outcome(rela_path, info), dir_status)
+    Ok(delegate.emit(EntryRef::from_outcome(rela_path, info), dir_status))
 }

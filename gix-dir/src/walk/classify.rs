@@ -136,7 +136,10 @@ pub fn path(
     filename_start_idx: usize,
     disk_kind: Option<entry::Kind>,
     on_demand_disk_kind: impl FnOnce() -> Option<entry::Kind>,
-    Options {
+    options: Options<'_>,
+    ctx: &mut Context<'_>,
+) -> Result<Outcome> {
+    let Options {
         ignore_case,
         recurse_repositories,
         emit_ignored,
@@ -145,9 +148,7 @@ pub fn path(
         symlinks_to_directories_are_ignored_like_directories,
         worktree_relative_worktree_dirs,
         ..
-    }: Options<'_>,
-    ctx: &mut Context<'_>,
-) -> Result<Outcome> {
+    } = options;
     let mut out = Outcome {
         status: entry::Status::Pruned,
         property: None,
@@ -192,12 +193,27 @@ pub fn path(
         return Ok(out.with_status(entry::Status::Pruned));
     }
 
-    let (uptodate_index_kind, index_kind, property) = resolve_file_type_with_index(
+    let (uptodate_index_kind, mut index_kind, property) = resolve_file_type_with_index(
         rela_path,
         ctx.index,
         ctx.ignore_case_index_lookup.filter(|_| ignore_case),
     );
     let mut kind = uptodate_index_kind.or(disk_kind).or_else(on_demand_disk_kind);
+    if kind == Some(entry::Kind::Directory) && index_kind.is_some_and(|kind| !kind.is_dir()) {
+        // A conflict can index both a file and its children; keep the directory tracked.
+        let has_indexed_children = if let Some(lookup) = ctx.ignore_case_index_lookup.filter(|_| ignore_case) {
+            ctx.index
+                .path_is_directory_icase(rela_path.as_bstr(), ignore_case, lookup)
+        } else {
+            rela_path.push(b'/');
+            let has_children = ctx.index.prefixed_entries_range(rela_path.as_bstr()).is_some();
+            rela_path.pop();
+            has_children
+        };
+        if has_indexed_children {
+            index_kind = Some(entry::Kind::Directory);
+        }
+    }
 
     // We always check the pathspec to have the value filled in reliably.
     out.pathspec_match = ctx
@@ -212,7 +228,8 @@ pub fn path(
     }
 
     let maybe_status = if property.is_none() {
-        (index_kind.map(|k| k.is_dir()) == kind.map(|k| k.is_dir())).then_some(entry::Status::Tracked)
+        (index_kind == Some(entry::Kind::Repository) || index_kind.map(|k| k.is_dir()) == kind.map(|k| k.is_dir()))
+            .then_some(entry::Status::Tracked)
     } else {
         out.property = property;
         Some(entry::Status::Pruned)
@@ -259,13 +276,17 @@ pub fn path(
         .or_raise(|| message("Failed to update the excludes stack to see if a path is excluded"))?
     {
         if emit_ignored.is_some() {
+            let check_ignored_repository = kind == Some(entry::Kind::Directory)
+                && options.hide_empty_ignored_directories()
+                && (!options.skip_ignored_directory_checks || out.pathspec_match.is_none_or(|m| !m.should_ignore()));
             if matches!(
                 for_deletion,
                 Some(
                     ForDeletionMode::FindNonBareRepositoriesInIgnoredDirectories
                         | ForDeletionMode::FindRepositoriesInIgnoredDirectories
                 )
-            ) {
+            ) || check_ignored_repository
+            {
                 kind = maybe_upgrade_to_repository(
                     kind,
                     matches!(
@@ -422,7 +443,8 @@ fn resolve_file_type_with_index(
             }
         }
     } else {
-        match index.entry_by_path(rela_path.as_bstr()) {
+        // Prefer our side's type, but conflicts without ours are tracked as well.
+        match index.entry_range(rela_path.as_bstr()) {
             None => {
                 rela_path.push(b'/');
                 let res = index.prefixed_entries_range(rela_path.as_bstr());
@@ -458,7 +480,14 @@ fn resolve_file_type_with_index(
                 }
                 (kind, is_tracked.then_some(entry::Kind::Directory))
             }
-            Some(entry) => entry_to_kinds(entry),
+            Some(range) => {
+                let entries = &index.entries()[range];
+                let entry = entries
+                    .iter()
+                    .find(|entry| entry.stage() == gix_index::entry::Stage::Ours)
+                    .unwrap_or_else(|| &entries[entries.len() - 1]);
+                entry_to_kinds(entry)
+            }
         }
     };
     (uptodate_kind, index_kind, special_property)

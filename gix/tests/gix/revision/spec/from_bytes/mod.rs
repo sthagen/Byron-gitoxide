@@ -60,13 +60,155 @@ mod sibling_branch {
     }
 
     #[test]
+    fn tracking_branch_reflog_matches_git() -> TestResult {
+        let fixture = gix_testtools::scripted_fixture_read_only("make_tracking_branch_revspecs.sh")?;
+        let repo = gix::open_opts(fixture, crate::restricted())?;
+        for op in ["upstream", "u", "push"] {
+            for branch in ["", "HEAD", "main"] {
+                for query in ["0", "1", "2000-01-01 12:00:00 +0000", "-1"] {
+                    let spec = format!("{branch}@{{{op}}}@{{{query}}}");
+                    assert_eq!(
+                        parse_spec(&spec, &repo).is_ok(),
+                        query != "-1",
+                        "{spec}: a tracking ref supports reflog lookups, not previous checkouts"
+                    );
+                }
+            }
+            for branch in ["local-a", "local-b"] {
+                for query in ["0", "u", "upstream", "push"] {
+                    let spec = format!("{branch}@{{{op}}}@{{{query}}}");
+                    assert_eq!(
+                        parse_spec(&spec, &repo).is_ok(),
+                        query == "0",
+                        "{spec}: only reflog lookups may follow a tracking selector"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hex_named_branch_selectors_match_git() -> TestResult {
+        let fixture = gix_testtools::scripted_fixture_read_only("make_tracking_branch_revspecs.sh")?;
+        let repo = gix::open_opts(&fixture, crate::restricted())?;
+        for branch in std::fs::read_to_string(fixture.join("hex-branches"))?.lines() {
+            for suffix in [
+                "",
+                "@{0}",
+                "@{1}",
+                "@{2000-01-01 12:00:00 +0000}",
+                "@{upstream}",
+                "@{push}",
+                "@{u}@{1}",
+            ] {
+                parse_spec(format!("{branch}{suffix}"), &repo)?;
+            }
+        }
+        let prefix = std::fs::read_to_string(fixture.join("unreferenced-prefix"))?;
+        assert!(
+            parse_spec(format!("{}@{{0}}", prefix.trim_end()), &repo).is_err(),
+            "an object prefix without a matching ref has no reflog"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn push_without_branch_remote_matches_git() -> TestResult {
+        push_tracking_matches_git("unconfigured", PUSH_MODES)
+    }
+
+    #[test]
+    fn push_with_separate_upstream_remote_matches_git() -> TestResult {
+        push_tracking_matches_git("triangular", PUSH_MODES)
+    }
+
+    #[test]
+    fn push_to_mirror_matches_git() -> TestResult {
+        push_tracking_matches_git("mirror", &["upstream", "nothing", "refspec", "no-fetch"])
+    }
+
+    const PUSH_MODES: &[&str] = &["upstream", "current", "matching", "simple", "refspec"];
+
+    fn push_tracking_matches_git(setup: &str, modes: &[&str]) -> TestResult {
+        use gix::{bstr::BStr, sec::Trust};
+
+        let fixture = gix_testtools::scripted_fixture_read_only("make_push_tracking_revspecs.sh")?;
+        for mode in modes {
+            let case = format!("{setup}-{mode}");
+            let path = fixture.join(&case);
+            let expected = std::fs::read_to_string(path.join("tracking-ref"))?;
+            let expected = expected.trim_end();
+            let expected = (!expected.is_empty()).then(|| BStr::new(expected));
+            let branch = "refs/heads/main".try_into()?;
+            let reduced = gix::open_opts(&path, crate::restricted().with_enforced_trust(Trust::Reduced))?;
+            assert_eq!(
+                reduced
+                    .branch_remote_tracking_ref_name(branch, gix::remote::Direction::Push)
+                    .transpose()?,
+                None,
+                "{case}: the default filter rejects reduced-trust push tracking configuration"
+            );
+            for trust in [Trust::Full, Trust::Reduced] {
+                let mut options = crate::restricted().with_enforced_trust(trust);
+                if trust == Trust::Reduced {
+                    options = options.filter_config_section(|meta| {
+                        meta.source == gix::config::Source::Local || gix::config::section::is_trusted(meta)
+                    });
+                }
+                let repo = gix::open_opts(&path, options)?;
+                for branch in ["", "HEAD", "main"] {
+                    let spec = format!("{branch}@{{push}}");
+                    let parsed = parse_spec(&spec, &repo);
+                    assert_eq!(
+                        parsed.as_ref().ok().map(|spec| spec
+                            .first_reference()
+                            .expect("a successful push selector resolves a tracking reference")
+                            .name()
+                            .as_bstr()),
+                        expected,
+                        "{case} ({trust:?}): {spec} matches Git's symbolic result"
+                    );
+                    for op in ["p", "P", "PuSh"] {
+                        let spec = format!("{branch}@{{{op}}}");
+                        let variant = repo.rev_parse(spec.as_str());
+                        assert_eq!(
+                            variant.as_deref().ok(),
+                            parsed.as_deref().ok(),
+                            "{case} ({trust:?}): {spec} resolves the same commit as @{{push}}"
+                        );
+                        assert_eq!(
+                            variant
+                                .as_ref()
+                                .ok()
+                                .and_then(|spec| spec.first_reference())
+                                .map(|reference| reference.name().as_bstr()),
+                            expected,
+                            "{case} ({trust:?}): {spec} resolves the same tracking reference as @{{push}}"
+                        );
+                    }
+                }
+                assert_eq!(
+                    repo.branch_remote_tracking_ref_name(branch, gix::remote::Direction::Push)
+                        .transpose()?
+                        .as_ref()
+                        .map(gix::refs::FullName::as_bstr),
+                    expected,
+                    "{case} ({trust:?}): the public tracking API matches Git's symbolic result"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn push_and_upstream() -> TestResult {
         let repo = repo("complex_graph").unwrap();
         for op in ["upstream", "push"] {
             for branch in ["", "main"] {
                 let actual = parse_spec(format!("{branch}@{{{op}}}"), &repo)?;
                 assert_eq!(actual.first_reference().expect("set"), "refs/remotes/origin/main");
-                assert_eq!(actual.second_reference(), None);
+                assert!(actual.second_reference().is_none());
                 assert_eq!(
                     actual.single().expect("just one"),
                     hex_to_id_sha1_only("55e825ebe8fd2ff78cad3826afb696b96b576a7e")
@@ -160,9 +302,9 @@ mod index {
 }
 
 #[test]
-fn names_are_made_available_via_references() {
-    let repo = repo("complex_graph").unwrap();
-    let spec = parse_spec_no_baseline("main..g", &repo).unwrap();
+fn names_are_made_available_via_references() -> TestResult {
+    let repo = repo("complex_graph")?;
+    let spec = repo.rev_parse("main..g")?;
     let (a, b) = spec.clone().into_references();
     assert_eq!(
         a.as_ref().map(|r| r.name().as_bstr().to_string()),
@@ -172,15 +314,31 @@ fn names_are_made_available_via_references() {
         b.as_ref().map(|r| r.name().as_bstr().to_string()),
         Some("refs/heads/g".into())
     );
-    assert_eq!(spec.first_reference(), a.as_ref().map(|r| &r.inner));
-    assert_eq!(spec.second_reference(), b.as_ref().map(|r| &r.inner));
-
-    let spec = parse_spec_no_baseline("@", &repo).unwrap();
-    assert_eq!(spec.second_reference(), None);
+    let first: &gix::Reference<'_> = spec.first_reference().expect("range start");
+    let second: &gix::Reference<'_> = spec.second_reference().expect("range end");
+    assert!(std::ptr::eq(first.repo(), &repo));
+    assert!(std::ptr::eq(second.repo(), &repo));
     assert_eq!(
-        spec.first_reference().map(|r| r.name.as_bstr().to_string()),
+        spec.first_reference(),
+        a.as_ref(),
+        "borrowing preserves the first snapshot"
+    );
+    assert_eq!(
+        spec.second_reference(),
+        b.as_ref(),
+        "borrowing preserves the second snapshot"
+    );
+
+    let spec = repo.rev_parse("@")?;
+    let id = spec.single().expect("HEAD resolves to one ID");
+    assert!(std::ptr::eq(spec.repo(), &repo), "the spec retains its owner");
+    assert!(std::ptr::eq(id.repo(), spec.repo()), "the ID shares the repository");
+    assert!(spec.second_reference().is_none());
+    assert_eq!(
+        spec.first_reference().map(|r| r.name().as_bstr().to_string()),
         Some("HEAD".into())
     );
+    Ok(())
 }
 
 #[test]
@@ -411,7 +569,7 @@ fn missing_objects_are_classified_without_a_missing_reference() -> TestResult {
         
         Caused by:
             0: Could not peel 'refs/heads/alias' to obtain its target
-            1: Could not peel reference to an object: object could not be found, object_id="Oid(1)", reference="refs/heads/missing-object",
+            1: An object with id Oid(1) could not be found,
     ]
     "#);
     Ok(())
@@ -527,7 +685,7 @@ fn invalid_head() {
     Caused by:
         0: Could not peel 'HEAD' to obtain its target
         ├─0: Reference "refs/heads/main" could not be found
-        │ └─0: The ref partially named "refs/heads/main" could not be found
+        │ └─ The ref partially named "refs/heads/main" could not be found
         └─1: Couldn't get object at internal index 0
     "#);
 

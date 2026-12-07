@@ -2,7 +2,6 @@ use crate::{Repository, clone::PrepareCheckout};
 
 ///
 pub mod main_worktree {
-    use std::sync::atomic::AtomicBool;
 
     use crate::error::{ResultExt, message};
 
@@ -30,21 +29,33 @@ pub mod main_worktree {
 
     /// Modification
     impl PrepareCheckout {
-        /// Checkout the main worktree, determining how many threads to use by looking at `checkout.workers`, defaulting to using
-        /// on thread per logical core.
+        /// Checkout the main worktree, determining how many threads to use by looking at `checkout.workers`.
+        /// Automatic threading uses one worker per logical core, capped at four on macOS.
         ///
         /// Note that this is a no-op if the remote was empty, leaving this repository empty as well. This can be validated by checking
         /// if the `head()` of the returned repository is *not* unborn.
         ///
+        /// Before checking out files, this may create and remove a temporary symlink in the worktree to probe
+        /// symlink support; see [`Repository::filesystem_options()`] for when this happens.
+        ///
+        /// # Interruption
+        ///
+        /// Like [`gix_worktree_state::checkout()`], interruption alone does not return an error: this method writes the
+        /// index and returns `Ok((repository, outcome))` even if only part of the worktree was checked out.
+        /// Callers must poll `should_interrupt` after this method returns to distinguish interruption from completion;
+        /// `Ok` and an outcome without errors do not guarantee a complete checkout.
+        ///
+        /// The returned repository and any partially checked-out files are retained when this preparation is dropped,
+        /// so the fetch does not need to be repeated. Finish checkout with
+        /// `git -C <destination> restore --source=HEAD --staged --worktree :/`, which overwrites tracked files.
+        ///
         /// # Panics
         ///
-        /// If called after it was successful. The reason here is that it auto-deletes the contained repository,
-        /// and keeps track of this by means of keeping just one repository instance, which is passed to the user
-        /// after success.
+        /// If called after it returned `Ok`, including after interruption, as the repository has already been passed to the caller.
         pub fn main_worktree<P>(
             &mut self,
             mut progress: P,
-            should_interrupt: &AtomicBool,
+            should_interrupt: &(dyn Fn() -> bool + Sync),
         ) -> Result<(Repository, gix_worktree_state::checkout::Outcome)>
         where
             P: gix_utils::progress::NestedProgress,
@@ -56,7 +67,7 @@ pub mod main_worktree {
         fn main_worktree_inner(
             &mut self,
             progress: &mut dyn gix_utils::progress::DynNestedProgress,
-            should_interrupt: &AtomicBool,
+            should_interrupt: &(dyn Fn() -> bool + Sync),
         ) -> Result<(Repository, gix_worktree_state::checkout::Outcome)> {
             let _span = gix_trace::coarse!("gix::clone::PrepareCheckout::main_worktree()");
             let repo = self
@@ -70,10 +81,7 @@ pub mod main_worktree {
                 ))
             })?;
 
-            let root_tree_id = match &self.ref_name {
-                Some(reference_val) => Some(repo.find_reference(reference_val)?.peel_to_id()?),
-                None => repo.head()?.try_peel_to_id()?,
-            };
+            let root_tree_id = repo.head()?.try_peel_to_id()?;
 
             let root_tree = match root_tree_id {
                 Some(id) => {
@@ -120,7 +128,7 @@ pub mod main_worktree {
             files.show_throughput(start);
             bytes.show_throughput(start);
 
-            index.write(Default::default())?;
+            index.write(Default::default(), repo.config.shared_repository_permissions)?;
             Ok((self.repo.take().expect("still present").clone(), outcome))
         }
     }
@@ -128,11 +136,11 @@ pub mod main_worktree {
 
 /// Access
 impl PrepareCheckout {
-    /// Get access to the repository while the checkout isn't yet completed.
+    /// Get access to the repository before checkout returns it to the caller.
     ///
     /// # Panics
     ///
-    /// If the checkout is completed and the [`Repository`] was already passed on to the caller.
+    /// If [`Self::main_worktree()`] returned `Ok`, including after interruption, and passed the [`Repository`] to the caller.
     pub fn repo(&self) -> &Repository {
         self.repo
             .as_ref()

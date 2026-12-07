@@ -1,5 +1,5 @@
-use std::sync::atomic::AtomicBool;
-
+use gix_error::{Class, ResourceExhaustionKind};
+use gix_pack::{data::DecodeLimits, multi_index::verify::integrity::Options};
 use gix_utils::progress;
 use maplit::btreemap;
 
@@ -9,19 +9,17 @@ use crate::{multi_index::multi_index, object_hash};
 fn checksum() -> gix_testtools::TestResult {
     let (file, _) = multi_index(object_hash());
     assert_eq!(
-        file.verify_checksum(&mut progress::Discard, &AtomicBool::new(false))?,
+        file.verify_checksum(&mut progress::Discard, &|| false)?,
         file.checksum()
     );
     Ok(())
 }
 
 #[test]
-fn integrity() {
+fn integrity() -> gix_error::TestResult {
     let object_hash = object_hash();
     let (file, _) = multi_index(object_hash);
-    let outcome = file
-        .verify_integrity(&mut progress::Discard, &AtomicBool::new(false), Default::default())
-        .unwrap();
+    let outcome = file.verify_integrity(&mut progress::Discard, &|| false, Default::default())?;
     assert_eq!(outcome.actual_index_checksum, file.checksum());
     assert_eq!(
         outcome.pack_traverse_statistics,
@@ -78,4 +76,25 @@ fn integrity() {
             _ => unimplemented!(),
         }]
     );
+
+    let err = file
+        .verify_integrity(
+            &mut progress::Discard,
+            &|| false,
+            Options {
+                decode_limits: DecodeLimits {
+                    max_decode_workspace_bytes: Some(1),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("a one-byte workspace cannot verify the referenced pack");
+    assert_eq!(
+        err.dominant_class(),
+        Some(Class::ResourceExhaustion(ResourceExhaustionKind::AllocationLimit)),
+        "multi-index verification applies the supplied workspace limit to the referenced pack"
+    );
+    Ok(())
 }

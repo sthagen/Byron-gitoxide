@@ -514,14 +514,17 @@ fn worktree_transitions(
         if !seen.insert(worktree_repo.git_dir().to_owned()) {
             continue;
         }
-        let head = worktree_repo
+        let old_id = worktree_repo
             .head()
-            .or_raise(|| message("could not inspect a worktree HEAD"))?;
-        let old_id = head.id().map(gix::Id::detach);
-        let raw_head = worktree_repo
-            .find_reference("HEAD")
-            .or_raise(|| message("could not read a worktree HEAD reference"))?;
-        let raw_head = state_from_target_ref(raw_head.target());
+            .or_raise(|| message("could not inspect a worktree HEAD"))?
+            .id()
+            .map(gix::Id::detach);
+        let raw_head = state_from_target_ref(
+            worktree_repo
+                .find_reference("HEAD")
+                .or_raise(|| message("could not read a worktree HEAD reference"))?
+                .target(),
+        );
         let current = gix::path::realpath(worktree_repo.git_dir())
             .or_raise(|| message("could not resolve an affected worktree Git directory"))?
             == current_git_dir;
@@ -716,7 +719,7 @@ pub(super) fn parse_config(repo: &gix::Repository, body: &BStr) -> Result<Vec<Re
         );
         let subsection = section
             .header()
-            .subsection_name()
+            .subsection_name_original()
             .ok_or_raise(|| message("an undo ref section has no reference name"))?;
         let name =
             FullName::try_from(subsection).or_raise(|| message("an undo entry contains an invalid reference name"))?;

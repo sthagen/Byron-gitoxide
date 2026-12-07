@@ -2,12 +2,12 @@ use std::{
     cmp::Ordering as CmpOrdering,
     collections::{BTreeSet, HashMap, HashSet},
     ffi::OsString,
-    sync::atomic::{AtomicBool, Ordering},
 };
 
 use gix::{
     Error, ObjectId, Result,
     bstr::{BStr, BString, ByteSlice, ByteVec},
+    commitgraph::Generation,
     error::{ErrorExt, OptionExt, ResultExt, message},
     objs::commit::ref_iter::Token,
 };
@@ -128,13 +128,13 @@ struct GraphCommit {
     id: ObjectId,
     parents: std::ops::Range<u32>,
     commit_time: gix::date::SecondsSinceUnixEpoch,
-    generation: u32,
+    generation: Generation,
     state: u8,
 }
 
 impl GraphCommit {
-    fn generation(&self) -> Option<gix::revwalk::graph::Generation> {
-        (self.generation != 0).then_some(self.generation)
+    fn generation(&self) -> Option<Generation> {
+        (self.generation != Generation::UNCOMPUTED).then_some(self.generation)
     }
 }
 
@@ -164,16 +164,14 @@ pub(crate) struct HistoryGraph {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct GenThenTime {
-    generation: gix::revwalk::graph::Generation,
+    generation: Generation,
     time: gix::date::SecondsSinceUnixEpoch,
 }
 
 impl From<&GraphCommit> for GenThenTime {
     fn from(commit: &GraphCommit) -> Self {
         GenThenTime {
-            generation: commit
-                .generation()
-                .unwrap_or(gix::commitgraph::GENERATION_NUMBER_INFINITY),
+            generation: commit.generation().unwrap_or(Generation::INFINITY),
             time: commit.commit_time,
         }
     }
@@ -211,7 +209,8 @@ impl HistoryGraph {
                 id: *id,
                 parents: start..end,
                 commit_time: index.as_usize() as i64,
-                generation: index.as_usize() as u32 + 1,
+                // These synthetic commits use their timestamps for queue ordering.
+                generation: Generation::UNCOMPUTED,
                 state: NODE_LOADED,
             };
         }
@@ -248,7 +247,7 @@ impl HistoryGraph {
             id,
             parents: 0..0,
             commit_time: 0,
-            generation: 0,
+            generation: Generation::UNCOMPUTED,
             state: 0,
         });
         self.by_id.insert(id, index);
@@ -493,7 +492,7 @@ impl HistoryGraph {
     fn ensure_commit(
         &mut self,
         repo: &gix::Repository,
-        cache: Option<&gix::commitgraph::Graph>,
+        commit_graph: Option<&gix::commitgraph::Graph>,
         shallow: &HashSet<ObjectId>,
         id: ObjectId,
         buf: &mut Vec<u8>,
@@ -502,7 +501,7 @@ impl HistoryGraph {
         if self.commits[index.as_usize()].state & NODE_LOADED != 0 {
             return Ok(index);
         }
-        let commit = gix::traverse::commit::find(cache, &repo.objects, &id, buf)?;
+        let commit = gix::traverse::commit::find(commit_graph, &repo.objects, &id, buf)?;
         let (mut parents, commit_time, generation) = match commit {
             gix::traverse::commit::Either::CommitRefIter(iter) => {
                 let mut parents = gix::traverse::commit::ParentIds::new();
@@ -520,12 +519,12 @@ impl HistoryGraph {
                 }
                 (parents, commit_time, None)
             }
-            gix::traverse::commit::Either::CachedCommit(commit) => {
-                let cache = cache.expect("cached commits originate from the provided commit-graph");
+            gix::traverse::commit::Either::CommitGraph(commit) => {
+                let commit_graph = commit_graph.expect("the commit came from the commit-graph");
                 let mut parents = gix::traverse::commit::ParentIds::new();
                 for parent in commit.iter_parents() {
                     let parent = parent.or_raise(|| message("could not decode commit-graph parent"))?;
-                    parents.push(cache.id_at(parent).to_owned());
+                    parents.push(commit_graph.id_at(parent).to_owned());
                 }
                 (
                     parents,
@@ -549,7 +548,7 @@ impl HistoryGraph {
         let node = &mut self.commits[index.as_usize()];
         node.parents = start..end;
         node.commit_time = commit_time;
-        node.generation = generation.unwrap_or_default();
+        node.generation = generation.unwrap_or(Generation::UNCOMPUTED);
         node.state |= NODE_LOADED;
         Ok(index)
     }
@@ -558,7 +557,7 @@ impl HistoryGraph {
     fn schedule_cached(
         &mut self,
         repo: &gix::Repository,
-        cache: Option<&gix::commitgraph::Graph>,
+        commit_graph: Option<&gix::commitgraph::Graph>,
         shallow: &HashSet<ObjectId>,
         states: &mut Vec<WalkState>,
         queue: &mut gix::revwalk::PriorityQueue<gix::date::SecondsSinceUnixEpoch, CommitIndex>,
@@ -566,7 +565,7 @@ impl HistoryGraph {
         id: ObjectId,
         flags: u8,
     ) -> Result<()> {
-        let index = self.ensure_commit(repo, cache, shallow, id, buf)?;
+        let index = self.ensure_commit(repo, commit_graph, shallow, id, buf)?;
         states.resize(self.commits.len(), WalkState::default());
         let state = &mut states[index.as_usize()];
         if state.flags & flags != flags {
@@ -793,7 +792,7 @@ impl HistoryGraph {
             .into_iter()
             .flat_map(|commits| commits.iter().copied().collect::<Vec<_>>())
             .collect();
-        let cache = repo.commit_graph_if_enabled()?;
+        let commit_graph = repo.commit_graph_if_enabled()?;
         let local_refs = local_refs_by_target(repo)?;
         let mut tracking = HashMap::new();
         let mut states = vec![WalkState::default(); self.commits.len()];
@@ -802,7 +801,7 @@ impl HistoryGraph {
         for id in refs.view_tips.iter().chain(&refs.hidden_tips).copied() {
             self.schedule_cached(
                 repo,
-                cache.as_ref(),
+                commit_graph.as_ref(),
                 &shallow,
                 &mut states,
                 &mut queue,
@@ -814,7 +813,7 @@ impl HistoryGraph {
         for &id in expand {
             self.schedule_cached(
                 repo,
-                cache.as_ref(),
+                commit_graph.as_ref(),
                 &shallow,
                 &mut states,
                 &mut queue,
@@ -832,7 +831,7 @@ impl HistoryGraph {
             if tracked.iter().any(|reference| reference.upstream.flatten().is_some()) {
                 self.schedule_cached(
                     repo,
-                    cache.as_ref(),
+                    commit_graph.as_ref(),
                     &shallow,
                     &mut states,
                     &mut queue,
@@ -844,7 +843,7 @@ impl HistoryGraph {
             for upstream in tracked.iter().filter_map(|reference| reference.upstream.flatten()) {
                 self.schedule_cached(
                     repo,
-                    cache.as_ref(),
+                    commit_graph.as_ref(),
                     &shallow,
                     &mut states,
                     &mut queue,
@@ -882,7 +881,7 @@ impl HistoryGraph {
                     if tracked.iter().any(|reference| reference.upstream.flatten().is_some()) {
                         self.schedule_cached(
                             repo,
-                            cache.as_ref(),
+                            commit_graph.as_ref(),
                             &shallow,
                             &mut states,
                             &mut queue,
@@ -894,7 +893,7 @@ impl HistoryGraph {
                     for upstream in tracked.iter().filter_map(|reference| reference.upstream.flatten()) {
                         self.schedule_cached(
                             repo,
-                            cache.as_ref(),
+                            commit_graph.as_ref(),
                             &shallow,
                             &mut states,
                             &mut queue,
@@ -961,7 +960,7 @@ impl HistoryGraph {
             for parent in parent_indices {
                 self.schedule_cached(
                     repo,
-                    cache.as_ref(),
+                    commit_graph.as_ref(),
                     &shallow,
                     &mut states,
                     &mut queue,
@@ -1087,7 +1086,7 @@ struct WalkState {
 fn schedule(
     graph: &mut HistoryGraph,
     repo: &gix::Repository,
-    cache: Option<&gix::commitgraph::Graph>,
+    commit_graph: Option<&gix::commitgraph::Graph>,
     states: &mut Vec<Node>,
     queue: &mut gix::revwalk::PriorityQueue<gix::date::SecondsSinceUnixEpoch, CommitIndex>,
     shallow: &HashSet<ObjectId>,
@@ -1095,7 +1094,7 @@ fn schedule(
     id: ObjectId,
     flags: u8,
 ) -> Result<()> {
-    let index = graph.ensure_commit(repo, cache, shallow, id, buf)?;
+    let index = graph.ensure_commit(repo, commit_graph, shallow, id, buf)?;
     states.resize(graph.commits.len(), Node::default());
     let state = &mut states[index.as_usize()];
     if state.flags & flags != flags {
@@ -1108,7 +1107,7 @@ fn schedule(
 fn hidden_frontier(
     graph: &mut HistoryGraph,
     repo: &gix::Repository,
-    cache: Option<&gix::commitgraph::Graph>,
+    commit_graph: Option<&gix::commitgraph::Graph>,
     visible_tips: &[ObjectId],
     hidden_tips: &[ObjectId],
     shallow: &HashSet<ObjectId>,
@@ -1121,7 +1120,7 @@ fn hidden_frontier(
     let mut buf = Vec::new();
     for (tips, flag) in [(visible_tips, VISIBLE), (hidden_tips, HIDDEN)] {
         for &id in tips {
-            let index = graph.ensure_commit(repo, cache, shallow, id, &mut buf)?;
+            let index = graph.ensure_commit(repo, commit_graph, shallow, id, &mut buf)?;
             flags.resize(graph.commits.len(), 0);
             flags[index.as_usize()] |= flag;
             queue.insert(GenThenTime::from(&graph.commits[index.as_usize()]), index);
@@ -1137,7 +1136,7 @@ fn hidden_frontier(
         let parents = graph.known_parents(index).to_vec();
         for parent in parents {
             let parent_id = graph.id(parent);
-            let parent = graph.ensure_commit(repo, cache, shallow, parent_id, &mut buf)?;
+            let parent = graph.ensure_commit(repo, commit_graph, shallow, parent_id, &mut buf)?;
             flags.resize(graph.commits.len(), 0);
             let parent_flags = &mut flags[parent.as_usize()];
             if *parent_flags & propagated != propagated {
@@ -1220,7 +1219,7 @@ pub(crate) fn load(
     hidden_revisions: &[OsString],
     include_worktrees: bool,
     authors: &SharedAuthors,
-    cancelled: &AtomicBool,
+    mut should_interrupt: impl FnMut() -> bool,
     mut emit: impl FnMut(Event) -> bool,
 ) -> Result<()> {
     let refs = snapshot(repo, revisions, hidden_revisions, include_worktrees)?;
@@ -1248,7 +1247,7 @@ pub(crate) fn load(
         let mut authors = gix::parallel::lock(authors);
         let mut buf = Vec::new();
         for &id in &hidden_tips {
-            if cancelled.load(Ordering::Relaxed) {
+            if should_interrupt() {
                 emit(Event::Cancelled);
                 return Ok(());
             }
@@ -1309,7 +1308,7 @@ pub(crate) fn load(
     let mut connected = Vec::new();
     let mut connected_seen = HashSet::new();
     while let Some((_time, index)) = queue.pop() {
-        if cancelled.load(Ordering::Relaxed) {
+        if should_interrupt() {
             emit(Event::Cancelled);
             return Ok(());
         }
@@ -1468,7 +1467,7 @@ pub(crate) fn load(
         let mut attributions = Vec::new();
         let mut authors = gix::parallel::lock(authors);
         for id in connected {
-            if cancelled.load(Ordering::Relaxed) {
+            if should_interrupt() {
                 emit(Event::Cancelled);
                 return Ok(());
             }
@@ -1553,7 +1552,6 @@ fn snapshot_inner(
     let fetch_remote = active_branch
         .as_ref()
         .and_then(|branch| repo.branch_remote_name(branch.shorten(), gix::remote::Direction::Fetch))
-        .map(|name| name.as_bstr().to_owned())
         .or_else(|| repo.remote_default_name(gix::remote::Direction::Fetch));
     let pins = pins
         .into_iter()
@@ -1875,14 +1873,14 @@ pub(crate) fn referenced_refs(
             .or_raise(|| message!("could not parse revision {revision}"))?;
         for reference in [spec.first_reference(), spec.second_reference()].into_iter().flatten() {
             gix::error::ensure!(
-                !crate::edit::undo::ref_chain_reaches_internal(repo, reference.name.as_ref())?,
+                !crate::edit::undo::ref_chain_reaches_internal(repo, reference.name())?,
                 message("internal Tix state is not a selectable revision")
             );
             gix::error::ensure!(
-                !crate::edit::replay_refs::ref_chain_reaches(repo, reference.name.as_ref())?,
+                !crate::edit::replay_refs::ref_chain_reaches(repo, reference.name())?,
                 "merge replay resources are not selectable revisions"
             );
-            insert_ref_chain(repo, reference.name.as_bstr(), &mut out)?;
+            insert_ref_chain(repo, reference.name().as_bstr(), &mut out)?;
         }
     }
     Ok(out)
@@ -1975,7 +1973,6 @@ fn decode_metadata<'a>(
         match token? {
             Token::Author { signature } => {
                 author_time = Some(signature.time()?);
-                let signature = signature.trim();
                 author = Some(authors.intern_author(signature.name, signature.email));
             }
             Token::Committer { signature } => {
@@ -1992,7 +1989,7 @@ fn decode_metadata<'a>(
                         };
                         let mut value: &[u8] = trailer.value.as_ref();
                         let identity = match gix::actor::IdentityRef::from_bytes_consuming(&mut value) {
-                            Ok(identity) if value.trim().is_empty() => identity.trim(),
+                            Ok(identity) if value.trim().is_empty() => identity,
                             _ if kind == AttributionKind::Assisted && !trailer.value.trim().is_empty() => {
                                 gix::actor::IdentityRef {
                                     name: trailer.value.trim().as_bstr(),
@@ -2090,21 +2087,13 @@ pub(crate) fn available_hidden_revisions(
 fn auto_hidden_revisions(repo: &gix::Repository) -> Result<Vec<OsString>> {
     let mut branches = BTreeSet::new();
     for remote_name in repo.remote_names() {
-        let mut head = BString::from("refs/remotes/");
-        head.extend_from_slice(&remote_name);
-        head.extend_from_slice(b"/HEAD");
-        let Ok(Some(reference)) = repo.try_find_reference(head.as_bstr()) else {
+        let Ok(remote) = repo.find_remote(remote_name) else {
             continue;
         };
-        let target = reference.target();
-        let Some(tracking) = target.try_name() else { continue };
-        let Ok(Some((upstream, remote))) = repo.upstream_branch_and_remote_for_tracking_branch(tracking) else {
+        let Ok(Some(branch)) = remote.default_branch() else {
             continue;
         };
-        if remote.name().map(gix::remote::Name::as_bstr) != Some(remote_name.as_bstr()) {
-            continue;
-        }
-        let Ok(Some(mut local)) = repo.try_find_reference(upstream.as_ref()) else {
+        let Ok(Some(mut local)) = repo.try_find_reference(branch.as_ref()) else {
             continue;
         };
         let Ok(id) = local.peel_to_id() else { continue };
@@ -2112,7 +2101,7 @@ fn auto_hidden_revisions(repo: &gix::Repository) -> Result<Vec<OsString>> {
             .find_header(id)
             .is_ok_and(|header| header.kind() == gix::object::Kind::Commit)
         {
-            branches.insert(upstream);
+            branches.insert(branch);
         }
     }
     branches
@@ -2157,14 +2146,14 @@ pub(crate) fn resolve_revision(
     revision: &BStr,
 ) -> Result<(ObjectId, Option<gix::refs::FullName>)> {
     let spec = repo.rev_parse(revision)?;
-    let first_reference = spec.first_reference().map(|reference| reference.name.clone());
+    let first_reference = spec.first_reference().map(|reference| reference.name().to_owned());
     for reference in [spec.first_reference(), spec.second_reference()].into_iter().flatten() {
         gix::error::ensure!(
-            !crate::edit::undo::ref_chain_reaches_internal(repo, reference.name.as_ref())?,
+            !crate::edit::undo::ref_chain_reaches_internal(repo, reference.name())?,
             message("internal Tix state is not a selectable revision")
         );
         gix::error::ensure!(
-            !crate::edit::replay_refs::ref_chain_reaches(repo, reference.name.as_ref())?,
+            !crate::edit::replay_refs::ref_chain_reaches(repo, reference.name())?,
             "merge replay resources are not selectable revisions"
         );
     }
@@ -2189,6 +2178,7 @@ pub(crate) fn resolve_revision(
 
 impl Authors {
     fn intern_author(&mut self, name: &[u8], email: &[u8]) -> &'static Author {
+        let name = name.trim_end_with(|c| c.is_ascii() && gix::utils::git_is_space(c as u8));
         let name = self.intern_string(name);
         let email = self.intern_string(email);
         self.authors.entry((name, email)).or_insert_with(|| {
@@ -2428,7 +2418,7 @@ mod tests {
         ObjectId::Sha1(bytes)
     }
 
-    fn insert_commit(graph: &mut HistoryGraph, n: u8, parents: &[u8], generation: u32) {
+    fn insert_commit(graph: &mut HistoryGraph, n: u8, parents: &[u8], commit_time: gix::date::SecondsSinceUnixEpoch) {
         let index = graph.intern(id(n)).expect("the small test graph fits in u32");
         let parents: Vec<_> = parents
             .iter()
@@ -2440,8 +2430,9 @@ mod tests {
         graph.commits[index.as_usize()] = GraphCommit {
             id: id(n),
             parents: start..end,
-            commit_time: generation.into(),
-            generation,
+            // Tests set newer timestamps on children to preserve the painting order without a commit-graph.
+            commit_time,
+            generation: Generation::UNCOMPUTED,
             state: NODE_LOADED,
         };
     }
@@ -2456,7 +2447,7 @@ mod tests {
             &hidden_revisions.iter().map(OsString::from).collect::<Vec<_>>(),
             false,
             &authors,
-            &AtomicBool::new(false),
+            || false,
             |event| {
                 events.push(event);
                 true
@@ -2488,7 +2479,7 @@ mod tests {
     #[test]
     fn paints_criss_cross_relations_from_cached_parents() {
         let mut graph = HistoryGraph::default();
-        for (n, parents, generation) in [
+        for (n, parents, commit_time) in [
             (1, vec![], 1),
             (2, vec![1], 2),
             (3, vec![1], 2),
@@ -2497,7 +2488,7 @@ mod tests {
             (6, vec![4], 4),
             (7, vec![5], 4),
         ] {
-            insert_commit(&mut graph, n, &parents, generation);
+            insert_commit(&mut graph, n, &parents, commit_time);
         }
 
         assert_eq!(
@@ -2510,8 +2501,8 @@ mod tests {
     #[test]
     fn switches_cached_rev_sets_without_leaking_the_previous_view() {
         let mut graph = HistoryGraph::default();
-        for (n, parents, generation) in [(1, vec![], 1), (2, vec![1], 2), (3, vec![1], 2), (4, vec![2], 3)] {
-            insert_commit(&mut graph, n, &parents, generation);
+        for (n, parents, commit_time) in [(1, vec![], 1), (2, vec![1], 2), (3, vec![1], 2), (4, vec![2], 3)] {
+            insert_commit(&mut graph, n, &parents, commit_time);
         }
 
         graph.switch_view(&[id(4)], &[id(3)]);
@@ -2552,14 +2543,14 @@ mod tests {
     #[test]
     fn marks_visible_views_behind_hidden_branches_at_their_base() {
         let mut graph = HistoryGraph::default();
-        for (n, parents, generation) in [
+        for (n, parents, commit_time) in [
             (1, vec![], 1),
             (2, vec![1], 2),
             (3, vec![1], 2),
             (4, vec![3], 3),
             (5, vec![], 1),
         ] {
-            insert_commit(&mut graph, n, &parents, generation);
+            insert_commit(&mut graph, n, &parents, commit_time);
         }
 
         assert_eq!(
@@ -2628,6 +2619,16 @@ mod tests {
                 "+refs/heads/missing:refs/remotes/stale/default",
                 "refs/remotes/stale/default",
             ),
+            (
+                "custom",
+                "+refs/heads/merged:refs/tracking/custom/default",
+                "refs/tracking/custom/default",
+            ),
+            (
+                "overlap",
+                "+refs/heads/topic:refs/remotes/origin/main",
+                "refs/remotes/origin/main",
+            ),
         ] {
             git(&["config", &format!("remote.{remote}.url"), "https://example.com/repo"])?;
             git(&["config", &format!("remote.{remote}.fetch"), fetch])?;
@@ -2641,17 +2642,89 @@ mod tests {
         let repo = crate::test_repository::open(path)?;
         assert_eq!(
             auto_hidden_revisions(&repo)?,
-            [OsString::from("refs/heads/main"), OsString::from("refs/heads/trunk")],
-            "remote defaults are reverse-mapped, deduplicated, and limited to existing local branches"
+            [
+                "refs/heads/main",
+                "refs/heads/merged",
+                "refs/heads/topic",
+                "refs/heads/trunk"
+            ]
+            .map(OsString::from),
+            "each remote's own refspecs determine its default, even with overlapping or custom tracking destinations"
         );
         assert_eq!(
             available_hidden_revisions(&repo, &[OsString::from("topic")], true)?.0,
             [
                 OsString::from("topic"),
                 OsString::from("refs/heads/main"),
+                OsString::from("refs/heads/merged"),
+                OsString::from("refs/heads/topic"),
                 OsString::from("refs/heads/trunk")
             ],
-            "explicit and inferred hidden revisions are combined"
+            "explicit and inferred hidden revisions are combined and remote defaults are deduplicated"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn remote_defaults_ignore_unknown_invalid_and_non_commit_branches() -> TestResult {
+        let fixture = gix_testtools::scripted_fixture_writable("history.sh")?;
+        let path = fixture.path();
+        let repo = crate::test_repository::open(path)?;
+        let blob_id = repo.write_blob(b"not a commit")?;
+        repo.reference(
+            "refs/heads/not-a-commit",
+            blob_id,
+            gix::refs::transaction::PreviousValue::MustNotExist,
+            "prepare a non-commit default branch",
+        )?;
+        for (remote, source) in [
+            ("valid", "refs/heads/merged"),
+            ("no-head", "refs/heads/main"),
+            ("direct", "refs/heads/topic"),
+            ("unmapped", "refs/heads/main"),
+            ("ambiguous", "refs/heads/main"),
+            ("tag", "refs/tags/v1"),
+            ("unqualified", "topic"),
+            ("head-source", "HEAD"),
+            ("non-commit", "refs/heads/not-a-commit"),
+            ("invalid-config", "invalid refspec"),
+        ] {
+            let tracking = format!("refs/remotes/{remote}/default");
+            gix_testtools::git(path, &format!("config remote.{remote}.url https://example.com/repo"))?;
+            let output = gix_testtools::git_command(path)
+                .args([
+                    "config",
+                    &format!("remote.{remote}.fetch"),
+                    &format!("+{source}:{tracking}"),
+                ])
+                .output()?;
+            assert!(output.status.success(), "configure the fetch refspec for {remote}");
+            if remote == "direct" {
+                gix_testtools::git(path, &format!("update-ref refs/remotes/{remote}/HEAD main"))?;
+            } else if remote != "no-head" {
+                let target = if remote == "unmapped" {
+                    format!("{tracking}-other")
+                } else {
+                    tracking
+                };
+                gix_testtools::git(path, &format!("update-ref {target} main"))?;
+                gix_testtools::git(path, &format!("symbolic-ref refs/remotes/{remote}/HEAD {target}"))?;
+            }
+        }
+        gix_testtools::git(
+            path,
+            "config --add remote.ambiguous.fetch +refs/heads/topic:refs/remotes/ambiguous/default",
+        )?;
+
+        let repo = crate::test_repository::open(path)?;
+        assert!(
+            repo.find_remote("ambiguous")?.default_branch().is_err(),
+            "multiple branches mapping to the same target make a remote default ambiguous"
+        );
+        assert_eq!(
+            auto_hidden_revisions(&repo)?,
+            [OsString::from("refs/heads/merged")],
+            "invalid remotes and unknown or non-commit defaults do not prevent hiding a valid local default"
         );
         Ok(())
     }
@@ -3881,10 +3954,18 @@ mod tests {
         let mut cancelled = Vec::new();
         let authors = gix::parallel::OwnShared::new(gix::parallel::Mutable::new(Authors::default()));
         let repo = crate::test_repository::open(&fixture)?;
-        load(&repo, &[], &[], false, &authors, &AtomicBool::new(true), |event| {
-            cancelled.push(event);
-            true
-        })?;
+        load(
+            &repo,
+            &[],
+            &[],
+            false,
+            &authors,
+            || true,
+            |event| {
+                cancelled.push(event);
+                true
+            },
+        )?;
         assert!(
             matches!(cancelled.as_slice(), [Event::Decorations(_), Event::Cancelled]),
             "cancellation preserves decorations and stops before commits"

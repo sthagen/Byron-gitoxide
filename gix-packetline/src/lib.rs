@@ -56,7 +56,7 @@ pub mod async_io {
     mod read;
     pub use read::StreamingPeekableIter;
     mod sidebands;
-    pub use sidebands::WithSidebands;
+    pub use sidebands::{ReadLineFuture, WithSidebands};
     mod write;
     pub use write::Writer;
 }
@@ -176,9 +176,7 @@ impl<'a> PacketLineRef<'a> {
             2 => BandRef::Progress(d),
             3 => BandRef::Error(d),
             band => {
-                bail!(gix_error::validation(format!(
-                    "attempt to decode a non-side channel line or input was malformed: {band}"
-                )));
+                bail!("attempt to decode a non-side channel line or input was malformed: {band}".validation());
             }
         })
     }

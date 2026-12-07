@@ -50,10 +50,8 @@ impl MinTrustLevel {
         &'static self,
         value: impl gix_utils::AsBStr,
     ) -> Result<gix_object::signature::verify::TrustLevel> {
-        use crate::bstr::ByteSlice;
-
         let value = value.as_bstr();
-        gix_object::signature::verify::TrustLevel::from_bytes(value.trim()).ok_or_else(|| {
+        gix_object::signature::verify::TrustLevel::from_bytes(value).ok_or_else(|| {
             config::key::error_with_value(self, "Invalid signature trust level", value).validation_error()
         })
     }
@@ -154,13 +152,15 @@ impl Section for Ssh {
     }
 }
 
-mod validate {
+/// Validation for `gpg` configuration keys.
+pub mod validate {
     use crate::{
         Result,
         bstr::BStr,
         config::tree::{Gpg, keys},
     };
 
+    /// Validate values for [`super::Format`].
     #[derive(Copy, Clone)]
     pub struct Format;
 
@@ -171,6 +171,7 @@ mod validate {
         }
     }
 
+    /// Validate values for [`super::MinTrustLevel`].
     #[derive(Copy, Clone)]
     pub struct MinTrustLevel;
 

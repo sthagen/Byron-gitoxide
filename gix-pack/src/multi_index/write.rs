@@ -57,7 +57,6 @@ pub(super) mod function {
     use gix_error::Result;
     use std::{
         path::PathBuf,
-        sync::atomic::{AtomicBool, Ordering},
         time::{Instant, SystemTime},
     };
 
@@ -75,7 +74,7 @@ pub(super) mod function {
         mut index_paths: Vec<PathBuf>,
         out: &mut dyn std::io::Write,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &dyn Fn() -> bool,
         Options { object_hash }: Options,
     ) -> Result<Outcome> {
         let out = gix_hash::io::Write::new(out, object_hash);
@@ -104,6 +103,7 @@ pub(super) mod function {
                     .and_then(|m| m.modified())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
                 let index = crate::index::File::at(index, object_hash)?;
+                index.verify_offsets(should_interrupt)?;
 
                 entries.try_reserve(index.num_objects() as usize).or_raise(|| {
                     gix_error::resource_exhaustion(
@@ -111,14 +111,17 @@ pub(super) mod function {
                         "Too many index entries to fit in memory",
                     )
                 })?;
-                entries.extend(index.iter().map(|e| Entry {
-                    id: e.oid,
-                    pack_index: index_id as u32,
-                    pack_offset: e.pack_offset,
-                    index_mtime: mtime,
-                }));
+                for entry in index.iter() {
+                    let entry = entry?;
+                    entries.push(Entry {
+                        id: entry.oid,
+                        pack_index: index_id as u32,
+                        pack_offset: entry.pack_offset,
+                        index_mtime: mtime,
+                    });
+                }
                 progress.inc();
-                ensure!(!should_interrupt.load(Ordering::Relaxed), cancelled("Interrupted"));
+                ensure!(!should_interrupt(), cancelled("Interrupted"));
             }
             progress.show_throughput(start);
 
@@ -133,7 +136,7 @@ pub(super) mod function {
             entries.dedup_by_key(|e| e.id);
             progress.inc_by(entries.len());
             progress.show_throughput(start);
-            ensure!(!should_interrupt.load(Ordering::Relaxed), cancelled("Interrupted"));
+            ensure!(!should_interrupt(), cancelled("Interrupted"));
             entries
         };
 
@@ -206,7 +209,7 @@ pub(super) mod function {
                 }
                 .map_err(gix_hash::io::from_std_io)?;
                 progress.inc();
-                ensure!(!should_interrupt.load(Ordering::Relaxed), cancelled("Interrupted"));
+                ensure!(!should_interrupt(), cancelled("Interrupted"));
             }
         }
 

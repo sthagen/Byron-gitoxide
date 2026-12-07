@@ -51,6 +51,70 @@ fn yes() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+#[parallel]
+fn dev_null_overrides_a_shallow_boundary() -> TestResult {
+    let mut repo = named_subrepo_opts("make_shallow_repo.sh", "trailing-space", crate::restricted())?;
+    assert!(
+        repo.shallow_commits()?.is_some(),
+        "the fixture starts with a shallow boundary"
+    );
+    repo.config_snapshot_mut()
+        .set_value(&gix::config::tree::gitoxide::Core::SHALLOW_FILE, "/dev/null")?;
+
+    let expected = gix_testtools::git(repo.git_dir(), "--shallow-file /dev/null rev-list HEAD")?;
+    let expected = expected
+        .lines()
+        .map(str::parse::<gix::ObjectId>)
+        .collect::<gix::Result<Vec<_>>>()?;
+    assert!(
+        repo.shallow_commits()?.is_none(),
+        "the override supplies no shallow boundary"
+    );
+    let actual = repo
+        .rev_walk([repo.head_id()?])
+        .all()?
+        .map(|info| info.map(|info| info.id))
+        .collect::<gix::Result<Vec<_>>>()?;
+    assert_eq!(
+        actual, expected,
+        "the override lets the walk reach the same commits as Git"
+    );
+    Ok(())
+}
+
+#[test]
+#[parallel]
+fn shallow_records_match_git() -> TestResult {
+    for name in ["trailing-space", "trailing-hex", "trailing-data"] {
+        let repo = named_subrepo_opts("make_shallow_repo.sh", name, crate::restricted())?;
+        let expected = std::fs::read_to_string(repo.git_dir().join("rev-list.baseline"))?
+            .lines()
+            .map(str::parse::<gix::ObjectId>)
+            .collect::<gix::Result<Vec<_>>>()?;
+        assert_eq!(expected.len(), 2, "{name}: Git stops at the shallow parent");
+        let actual = repo
+            .rev_walk([repo.head_id()?])
+            .all()?
+            .map(|info| info.map(|info| info.id))
+            .collect::<gix::Result<Vec<_>>>()?;
+        assert_eq!(
+            actual, expected,
+            "{name}: the revision walk stops at the same boundary as Git"
+        );
+    }
+
+    for name in ["short-id", "leading-space", "oversized-record"] {
+        let repo = named_subrepo_opts("make_shallow_repo.sh", name, crate::restricted())?;
+        assert!(
+            repo.shallow_commits().is_err(),
+            "{name}: Git also rejects the shallow record"
+        );
+    }
+    Ok(())
+}
+
 mod traverse {
     use gix_testtools::TestResult;
     use gix_traverse::commit::simple::CommitTimeOrder;

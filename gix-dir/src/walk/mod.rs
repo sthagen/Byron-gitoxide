@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, sync::atomic::AtomicBool};
+use std::collections::BTreeSet;
 
 use bstr::{BStr, BString};
 
@@ -34,6 +34,10 @@ pub mod delegate {
     }
 
     impl walk::Delegate for Collect {
+        fn should_interrupt(&self) -> bool {
+            false
+        }
+
         fn emit(&mut self, entry: EntryRef<'_>, dir_status: Option<entry::Status>) -> Action {
             self.unorded_entries.push((entry.to_owned(), dir_status));
             std::ops::ControlFlow::Continue(())
@@ -43,6 +47,10 @@ pub mod delegate {
 
 /// A way for the caller to control the traversal based on provided data.
 pub trait Delegate {
+    /// Return `true` to stop with a cancellation error, even when the walk is not emitting entries.
+    /// Return `false` if the delegate does not need to cancel the walk.
+    fn should_interrupt(&self) -> bool;
+
     /// Called for each observed `entry` *inside* a directory, or the directory itself if the traversal is configured
     /// to simplify the result (i.e. if every file in a directory is ignored, emit the containing directory instead
     /// of each file), or if the root of the traversal passes through a directory that can't be traversed.
@@ -71,7 +79,8 @@ pub trait Delegate {
     /// to allow traversing submodule worktrees.
     ///
     /// Note that this method will see all directories, even though not all of them may end up being [emitted](Self::emit()).
-    /// If this method returns `false`, the `entry` will always be emitted.
+    /// A `false` result leaves `entry` eligible for emission as a single directory entry.
+    /// A content check for a collapsed ignored directory uses this callback only at the directory itself.
     fn can_recurse(
         &mut self,
         entry: EntryRef<'_>,
@@ -98,11 +107,12 @@ pub enum EmissionMode {
     #[default]
     Matching,
     /// Emit only a containing directory if all of its entries are of the same type.
+    /// Tracked directories remain collapse boundaries even when their tracked entries are missing from disk.
     ///
     /// Note that doing so is more expensive as it requires us to keep track of all entries in the directory structure
     /// until it's clear what to finally emit.
     ///
-    /// Also note that empty *untracked* directories aren't empitted, also if these are nested (and empty)
+    /// Use [`Options::emit_empty_directories`] to control whether empty untracked directories are emitted.
     CollapseDirectory,
 }
 
@@ -165,6 +175,9 @@ pub struct Options<'a> {
     /// them, and otherwise assure that no entries are observable that shouldn't be deleted.
     /// If `None`, precious files are treated like expendable files, which is usually what you want when displaying them
     /// for addition to the repository, and the collapse of folders can be more generous in relation to ignored files.
+    /// Directory-open and iteration errors abort deletion walks, including errors caused by disappearing paths.
+    /// Other walks skip the unreadable directory, report the failure through tracing and
+    /// [`Outcome::read_dir_errors`], and prevent its ancestors from collapsing.
     pub for_deletion: Option<ForDeletionMode>,
     /// If `true`, we will not only find non-bare repositories in untracked directories, but also bare ones.
     ///
@@ -176,11 +189,31 @@ pub struct Options<'a> {
     pub emit_tracked: bool,
     /// Controls the way untracked files are emitted. By default, this is happening immediately and without any simplification.
     pub emit_untracked: EmissionMode,
-    /// If `true`, emit empty directories as well. Note that a directory also counts as empty if it has any amount or depth of nested
-    /// subdirectories, as long as none of them includes a file.
-    /// Thus, this makes leaf-level empty directories visible, as those don't have any content.
+    /// If `true`, also emit directories marked [`EmptyDirectory`](entry::Property::EmptyDirectory).
+    /// In non-deletion walks, this includes collapsed untracked directories whose only untracked
+    /// contents are empty directories. Those trees can also contain ignored files or directories.
+    /// With ignored output set to collapse in a non-deletion walk, `false` also checks ignored
+    /// subtrees for contents and suppresses summaries of empty trees.
+    /// See [`Self::skip_ignored_directory_checks`] for the faster reporting mode.
+    /// Ignored repositories count as single entries when [`Self::recurse_repositories`] is `false`.
     pub emit_empty_directories: bool,
+    /// Assume skipped ignored directories contain entries when ignored output is collapsed and
+    /// empty directories are hidden. This avoids opening those directories for a content check,
+    /// and empty ignored trees can appear in the result. Defaults to `false`.
+    /// Pathspec-driven traversal and the rules for deletion walks still apply.
+    ///
+    /// Suppose `d/` contains only `d/empty/` and `d/cache/leaf/`, and an ignore rule matches
+    /// `cache/`. With both emission modes set to collapse and no pathspec, the default checks
+    /// `cache/` and suppresses the summary for `d/`. Setting this field to `true` lets the walk
+    /// report `d/` as ignored based on the skipped `cache/`. A pathspec of `d` can still make
+    /// the walk traverse `cache/` and discover that it is empty.
+    /// If `d/cache/leaf/` contains a file, the content check stops once it finds that file.
+    pub skip_ignored_directory_checks: bool,
     /// If `None`, no entries inside of collapsed directories are emitted. Otherwise, act as specified by `Some(mode)`.
+    ///
+    /// When [`Self::emit_empty_directories`] is `false` and suppresses an empty untracked directory
+    /// summary, ignored entries requested via [`Self::emit_ignored`] are emitted as standalone
+    /// entries with `collapsed_directory_status` set to `None`.
     pub emit_collapsed: Option<CollapsedEntriesEmissionMode>,
     /// This is a `libgit2` compatibility flag, and if enabled, symlinks that point to directories will be considered a directory
     /// when checking for exclusion.
@@ -199,10 +232,6 @@ pub struct Options<'a> {
 
 /// All information that is required to perform a dirwalk, and classify paths properly.
 pub struct Context<'a> {
-    /// If not `None`, it will be checked before entering any directory to trigger early interruption.
-    ///
-    /// If this flag is `true` at any point in the iteration, it will abort with an error.
-    pub should_interrupt: Option<&'a AtomicBool>,
     /// The `git_dir` of the parent repository, after a call to [`gix_path::realpath()`].
     ///
     /// It's used to help us differentiate our own `.git` directory from nested unrelated repositories,
@@ -267,6 +296,10 @@ pub struct Context<'a> {
 pub struct Outcome {
     /// The amount of calls to read the directory contents.
     pub read_dir_calls: u32,
+    /// The amount of ignored directory-open, iteration, or entry-type errors during directory reads.
+    /// A nonzero value means the listing is incomplete; path and error details are available through tracing.
+    /// Always zero for successful deletion walks.
+    pub read_dir_errors: u32,
     /// The amount of returned entries provided to the callback. This number can be lower than `seen_entries`.
     pub returned_entries: usize,
     /// The amount of entries, prior to pathspecs filtering them out or otherwise excluding them.

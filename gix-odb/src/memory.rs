@@ -163,8 +163,19 @@ impl<T> gix_object::Exists for Proxy<T>
 where
     T: gix_object::Exists,
 {
-    fn exists(&self, id: &gix_hash::oid) -> bool {
-        self.memory.as_ref().is_some_and(|map| map.borrow().contains_key(id)) || self.inner.exists(id)
+    fn exists(&self, id: &gix_hash::oid) -> Result<bool> {
+        Ok(self.memory.as_ref().is_some_and(|map| map.borrow().contains_key(id)) || self.inner.exists(id)?)
+    }
+}
+
+impl<S> Proxy<Cache<crate::store::Handle<S>>>
+where
+    S: Deref<Target = crate::Store> + Clone,
+{
+    /// Check memory and the object store for an object to avoid a redundant write.
+    /// See [`Handle::contains_for_write()`](crate::store::Handle::contains_for_write) for disk lookup behavior.
+    pub fn contains_for_write(&self, id: &gix_hash::oid) -> bool {
+        self.memory.as_ref().is_some_and(|map| map.borrow().contains_key(id)) || self.inner.contains_for_write(id)
     }
 }
 

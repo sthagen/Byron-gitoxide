@@ -162,7 +162,7 @@ pub mod create_or_update {
 
                     if force_create_reflog || self.should_autocreate_reflog(&full_name) {
                         let parent_dir = log_path.parent().expect("always with parent directory");
-                        gix_tempfile::create_dir::all(parent_dir, Default::default(), 0)
+                        gix_fs::dir::create::all(parent_dir, Default::default(), self.shared_repository_permissions)
                             .or_raise(|| Message::new("Could not create reflog directory").with("path", parent_dir))?;
                         options.create(true);
                     }
@@ -173,7 +173,7 @@ pub mod create_or_update {
                         Err(err) => {
                             // TODO: when Kind::IsADirectory becomes stable, use that.
                             if log_path.is_dir() {
-                                gix_tempfile::remove_dir::empty_depth_first(log_path.clone())
+                                gix_fs::dir::remove::empty_depth_first(log_path.clone())
                                     .and_then(|_| options.open(&log_path))
                                     .map(Some)
                                     .or_raise(|| open_reflog_for_appending_error(log_path.as_path()))?
@@ -185,11 +185,27 @@ pub mod create_or_update {
 
                     if let Some(mut file) = file_for_appending {
                         let committer = committer.ok_or_raise(|| MissingCommitter)?;
+                        if cfg!(unix)
+                            && self.shared_repository_permissions != gix_fs::SharedPermissions::Umask
+                            && let Ok(metadata) = file.metadata()
+                        {
+                            let current = metadata.permissions();
+                            let adjusted = gix_fs::adjust_shared_repository_permissions(
+                                current.clone(),
+                                self.shared_repository_permissions,
+                            );
+                            if current != adjusted {
+                                // Like Git, append even if a collaborator cannot chmod another owner's reflog.
+                                file.set_permissions(adjusted).ok();
+                            }
+                        }
                         write!(file, "{} {} ", previous_oid.unwrap_or_else(|| new.kind().null()), new)
                             .and_then(|_| committer.trim().write_to(&mut file))
                             .and_then(|_| {
                                 if !message.is_empty() {
-                                    writeln!(file, "\t{message}")
+                                    file.write_all(b"\t")?;
+                                    file.write_all(message)?;
+                                    file.write_all(b"\n")
                                 } else {
                                     writeln!(file)
                                 }

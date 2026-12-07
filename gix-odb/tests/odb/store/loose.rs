@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::atomic::AtomicBool};
+use std::path::PathBuf;
 
 use gix_odb::loose::{Options, Store};
 use gix_testtools::fixture_path;
@@ -17,17 +17,6 @@ fn ldb_at(path: impl Into<PathBuf>) -> Store {
 
 fn ldb_at_opts(path: impl Into<PathBuf>, object_hash: gix_hash::Kind) -> Store {
     Store::at(path, object_hash)
-}
-
-fn limited_ldb(limit: usize) -> Store {
-    Store::at_opts(
-        fixture_path("objects"),
-        gix_hash::Kind::Sha1,
-        Options {
-            alloc_limit_bytes: Some(limit),
-            ..Default::default()
-        },
-    )
 }
 
 pub fn object_ids() -> Vec<gix_hash::ObjectId> {
@@ -55,10 +44,10 @@ pub fn locate_oid(id: gix_hash::ObjectId, buf: &mut Vec<u8>) -> gix_object::Data
 #[test]
 fn verify_integrity() -> gix_testtools::TestResult {
     let db = ldb();
-    let outcome = db.verify_integrity(&mut progress::Discard, &AtomicBool::new(false))?;
+    let outcome = db.verify_integrity(&mut progress::Discard, &|| false)?;
     assert_eq!(outcome.num_objects, 7, "all loose fixture objects were verified");
     let err = db
-        .verify_integrity(&mut progress::Discard, &AtomicBool::new(true))
+        .verify_integrity(&mut progress::Discard, &|| true)
         .expect_err("verification was interrupted");
     assert!(
         err.is_cancelled() && !err.is_retryable(),
@@ -261,6 +250,59 @@ mod lookup_prefix {
     };
 
     #[test]
+    fn parsed_prefixes_match_git_for_each_object_format() -> gix_testtools::TestResult {
+        let fixture = gix_testtools::scripted_fixture_read_only("make_prefix_lookup_repos.sh")?;
+        for object_hash in [gix_hash::Kind::Sha1, gix_hash::Kind::Sha256] {
+            let root = fixture.join(object_hash.to_string());
+            let store = super::ldb_at_opts(root.join("loose-objects"), object_hash);
+            let baseline = std::fs::read_to_string(root.join("prefixes.git"))?;
+            let mut lines = baseline.lines();
+            while let Some(prefix) = lines.next() {
+                let expected_id =
+                    gix_hash::ObjectId::from_hex(lines.next().expect("Git result follows prefix").as_bytes())?;
+                let prefix = gix_hash::Prefix::from_hex(prefix)?;
+                for mut candidates in [None, Some(HashSet::default())] {
+                    assert_eq!(
+                        store.lookup_prefix(prefix, candidates.as_mut())?,
+                        Some(Ok(expected_id)),
+                        "{object_hash}: parsed prefixes use the store's object format"
+                    );
+                    if let Some(candidates) = candidates {
+                        assert_eq!(candidates, hashset! {expected_id}, "the unique Git match is collected");
+                    }
+                }
+            }
+            let expected: HashSet<_> = std::fs::read_to_string(root.join("ambiguous.git"))?
+                .lines()
+                .map(|line| gix_hash::ObjectId::from_hex(line.as_bytes()))
+                .collect::<Result<_, _>>()?;
+            let mut candidates = HashSet::default();
+            assert_eq!(
+                store.lookup_prefix(gix_hash::Prefix::from_hex("dead")?, Some(&mut candidates))?,
+                Some(Err(())),
+                "both loose candidates make the prefix ambiguous"
+            );
+            assert_eq!(candidates, expected, "all loose candidates match Git");
+            if object_hash == gix_hash::Kind::Sha1 {
+                let prefix = format!(
+                    "{}0",
+                    baseline
+                        .lines()
+                        .nth(1)
+                        .expect("a full object ID follows the first prefix")
+                );
+                assert!(
+                    store
+                        .lookup_prefix(gix_hash::Prefix::from_hex(&prefix)?, None)?
+                        .is_none(),
+                    "a prefix longer than the stored hash cannot match"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn returns_none_for_prefixes_without_any_match() {
         let store = ldb();
         let prefix = gix_hash::Prefix::new(&gix_hash::ObjectId::null(gix_hash::Kind::Sha1), 7).unwrap();
@@ -334,12 +376,12 @@ mod lookup_prefix {
 
 mod find {
 
-    use gix_error::{Class, Message, MetadataValue, ResourceExhaustionKind};
+    use gix_error::{Class, Message, MetadataValue};
     use gix_object::{BlobRef, CommitRef, Kind, TagRef, TreeRef, bstr::ByteSlice, tree::EntryKind};
 
     use crate::{
         hex_to_id, hex_to_id_for_hash,
-        store::loose::{ldb, ldb_at_opts, limited_ldb, locate_oid},
+        store::loose::{ldb, ldb_at_opts, locate_oid},
     };
 
     fn find<'a>(hex: &str, buf: &'a mut Vec<u8>) -> gix_object::Data<'a> {
@@ -369,10 +411,7 @@ mod find {
         assert!(db.try_find(&id, &mut buf).is_err(), "it must not panic");
         assert!(db.try_header(&id).is_err(), "it must not panic");
         let err = db
-            .verify_integrity(
-                &mut gix_utils::progress::Discard,
-                &std::sync::atomic::AtomicBool::new(false),
-            )
+            .verify_integrity(&mut gix_utils::progress::Discard, &|| false)
             .expect_err("verification must report the invalid object");
         insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&(err), &[(&db.object_path(&id).to_string_lossy(), "<object-path>")]), "corrupt objects do not become valid when retried", @r#"
         Could not read loose object during verification, object_id="Oid(1)"
@@ -581,184 +620,149 @@ cjHJZXWmV4CcRfmLsXzU8s2cR9A0DBvOxhPD1TlKC2JhBFXigjuL9U4Rbq9tdegB
     }
 
     #[test]
-    fn blob_big_respects_alloc_limit_bytes() -> gix_testtools::TestResult {
-        let id = hex_to_id("a706d7cd20fc8ce71489f34b50cf01011c104193");
-        let db = limited_ldb(1);
-        let mut buf = Vec::new();
-
-        assert_eq!(
-            db.try_header(&id)?.expect("header present"),
-            (56915, Kind::Blob),
-            "header-only reads remain available"
-        );
+    fn decode_workspace_limit_is_checked_before_reserving() -> gix_testtools::TestResult {
+        let tag_id = hex_to_id("722fe60ad4f0276d5a8121970b5bb9dccdad4ef9");
+        let tag_size = 1024;
+        let db_with_limit = |limit| {
+            gix_odb::loose::Store::at_opts(
+                gix_testtools::fixture_path("objects"),
+                tag_id.kind(),
+                gix_odb::loose::Options {
+                    max_decode_workspace_bytes: Some(limit),
+                    ..Default::default()
+                },
+            )
+        };
+        let db = db_with_limit(tag_size - 1);
+        let mut out = Vec::new();
         let err = db
-            .try_find(&id, &mut buf)
-            .expect_err("the object exceeds the configured allocation limit");
-        let diagnostic = err
-            .iter_errors()
-            .filter_map(|error| error.downcast_ref::<Message>())
-            .find(|diagnostic| {
-                diagnostic.class == Some(Class::ResourceExhaustion(ResourceExhaustionKind::AllocationLimit))
-            })
-            .expect("the allocation limit has a diagnostic");
-        assert!(
-            diagnostic.values.is_empty(),
-            "allocation-limit diagnostics do not add size or limit metadata"
-        );
+            .try_find(&tag_id, &mut out)
+            .expect_err("the inflated tag body exceeds the decode workspace limit");
         assert_eq!(
-            diagnostic.message,
-            "Cannot store loose object of 56915 bytes in memory: the object exceeds the configured allocation limit of 1 bytes",
-            "allocation limits retain the requested size and configured limit in prose"
-        );
-        assert_eq!(
-            diagnostic.class,
-            Some(Class::ResourceExhaustion(ResourceExhaustionKind::AllocationLimit)),
-            "the context itself supplies the allocation-limit class"
-        );
-        assert_eq!(
-            err.iter_errors().count(),
-            2,
-            "the allocation diagnostic and lookup context are the only nodes"
-        );
-        insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&err, &[(&db.object_path(&id).to_string_lossy(), "<object-path>")]), "the allocation limit retains the lookup context and requested byte count", @r#"
-        Could not read loose object, path="<object-path>"
-
-        Caused by:
-            0: Cannot store loose object of 56915 bytes in memory: the object exceeds the configured allocation limit of 1 bytes
-        "#);
-        assert!(
-            err.probable_cause().is::<Message>(),
-            "no synthetic resource-exhaustion cause remains"
-        );
-        assert_eq!(
-            *err.metadata().next().expect("the lookup records its path"),
-            [("path".into(), MetadataValue::from(db.object_path(&id)))]
-                .into_iter()
-                .collect::<gix_error::Metadata>(),
-            "the lookup retains only the native object path"
-        );
-        assert_eq!(err.metadata().count(), 1, "only the lookup path carries metadata");
-        assert_eq!(
-            err.classify()
-                .map(|classification| classification.class())
-                .collect::<Vec<_>>(),
-            [gix_error::Class::ResourceExhaustion(
+            err.dominant_class(),
+            Some(Class::ResourceExhaustion(
                 gix_error::ResourceExhaustionKind::AllocationLimit
-            )],
-            "configured limits are classified only as resource exhaustion"
+            )),
+            "lookup reports the configured decode workspace limit"
         );
-        assert!(!err.is_corrupted(), "an allocation limit does not establish corruption");
-        assert!(!err.can_retry(), "retrying does not change the configured limit");
+        assert_eq!(out.capacity(), 0, "the body is rejected before allocating");
+        assert_eq!(
+            db.try_header(&tag_id)?,
+            Some((tag_size, Kind::Tag)),
+            "header lookup needs no body"
+        );
+
+        let tag = db_with_limit(tag_size)
+            .try_find(&tag_id, &mut out)?
+            .expect("only the inflated tag body counts toward the decode workspace limit");
+        assert_eq!(tag.data.len() as u64, tag_size, "the full body fits exactly");
         Ok(())
     }
 
     #[test]
-    fn unrepresentable_allocation_preserves_the_original_cause() -> gix_testtools::TestResult {
+    fn loose_object_stream_validation() -> gix_testtools::TestResult {
         use std::io::Write;
 
-        let tmp = gix_testtools::tempfile::tempdir()?;
+        #[derive(Clone, Copy)]
+        enum Tail {
+            Valid,
+            MissingChecksum,
+            TrailingBytes,
+        }
+
         let object_hash = gix_testtools::object_hash();
-        let db = ldb_at_opts(tmp.path(), object_hash);
-        let blob_id = object_hash.empty_blob();
-        let path = db.object_path(&blob_id);
-        std::fs::create_dir(path.parent().expect("loose objects have a parent directory"))?;
-        let size = u64::MAX;
-        let mut writer = gix_zlib::stream::deflate::Write::new(Vec::new(), gix_zlib::Compression::DEFAULT);
-        write!(writer, "blob {size}\0")?;
-        // Fill the initial header buffer so inflation is incomplete and allocation is attempted.
-        // The size fails usize conversion on 32-bit targets and Vec capacity checks on 64-bit targets.
-        writer.write_all(&[0; 64])?;
-        writer.flush()?;
-        std::fs::write(&path, writer.into_inner())?;
+        let body = [b'A'; 128];
+        let cases = [
+            ("short body", &body[..], body.len() as u64 + 1, Tail::Valid),
+            ("unrepresentable size", &body[..], u64::MAX, Tail::Valid),
+            ("long body", &body[..], 64, Tail::Valid),
+            ("missing checksum", &body[..], body.len() as u64, Tail::MissingChecksum),
+            ("trailing bytes after prefix", &body[..1], 1, Tail::TrailingBytes),
+            (
+                "trailing bytes after rest",
+                &body[..],
+                body.len() as u64,
+                Tail::TrailingBytes,
+            ),
+        ];
+        let (fixture, ()) =
+            gix_testtools::scripted_fixture_read_only_with_post("repo_with_loose_objects.sh", 6, |fixture| {
+                if let gix_testtools::FixtureState::Uninitialized(path) = fixture {
+                    for (name, body, size, tail) in cases {
+                        let objects = path.join(name);
+                        let store = ldb_at_opts(&objects, object_hash);
+                        let blob_id = gix_object::compute_hash(object_hash, Kind::Blob, body)?;
+                        let object_path = store.object_path(&blob_id);
+                        std::fs::create_dir_all(object_path.parent().expect("loose objects have a parent directory"))?;
+                        let mut writer =
+                            gix_zlib::stream::deflate::Write::new(Vec::new(), gix_zlib::Compression::DEFAULT);
+                        write!(writer, "blob {size}\0")?;
+                        writer.write_all(body)?;
+                        writer.flush()?;
+                        let mut compressed = writer.into_inner();
+                        match tail {
+                            Tail::Valid => {}
+                            Tail::MissingChecksum => {
+                                compressed.pop();
+                            }
+                            Tail::TrailingBytes => compressed.extend_from_slice(b"trailing bytes"),
+                        }
+                        std::fs::write(object_path, compressed)?;
+                        if matches!(tail, Tail::TrailingBytes) {
+                            let git = gix_testtools::git_command(path)
+                                .env("GIT_OBJECT_DIRECTORY", &objects)
+                                .args(["fsck", "--no-reflogs", "--no-dangling", &blob_id.to_string()])
+                                .output()?;
+                            let stderr = String::from_utf8_lossy(&git.stderr);
+                            assert!(!git.status.success(), "{name}: Git rejects the loose object: {stderr}");
+                            let object_suffix = format!(" '{blob_id}'");
+                            let diagnostic = stderr
+                                .lines()
+                                .find_map(|line| line.strip_prefix("error: ")?.strip_suffix(&object_suffix))
+                                .ok_or_else(|| format!("{name}: Git must diagnose the loose object: {stderr}"))?;
+                            std::fs::write(objects.join("fsck.error"), format!("{diagnostic}\n"))?;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
 
-        let mut buf = Vec::new();
-        let err = db
-            .try_find(&blob_id, &mut buf)
-            .expect_err("the advertised allocation cannot be represented");
-        assert!(
-            err.is_resource_exhausted(),
-            "unrepresentable allocations are resource exhaustion"
-        );
-        assert_eq!(
-            err.iter_errors().count(),
-            3,
-            "only path context, allocation context, and the real cause remain"
-        );
-        assert_eq!(
-            err.classify()
-                .map(|classification| classification.class())
-                .collect::<Vec<_>>(),
-            [Class::ResourceExhaustion(ResourceExhaustionKind::AllocationFailure)],
-            "both integer conversion and reservation failures retain their allocation-failure class"
-        );
-        let diagnostic = err
-            .iter_errors()
-            .filter_map(|error| error.downcast_ref::<Message>())
-            .find(|diagnostic| diagnostic.message.starts_with("Cannot store loose object"))
-            .expect("the failed allocation has a diagnostic");
-        assert!(
-            diagnostic.values.is_empty(),
-            "allocation diagnostics do not add size or limit metadata"
-        );
-        if usize::try_from(size).is_err() {
+        for (name, body, size, tail) in cases {
+            let objects = fixture.join(name);
+            let db = ldb_at_opts(&objects, object_hash);
+            let blob_id = gix_object::compute_hash(object_hash, Kind::Blob, body)?;
+            let mut buf = Vec::new();
+            let err = db
+                .try_find(&blob_id, &mut buf)
+                .expect_err("invalid loose streams must fail lookup");
+            if size == u64::MAX {
+                assert!(err.is_resource_exhausted(), "{name}: the size cannot be allocated");
+                assert_eq!(buf.capacity(), 0, "no allocation was attempted");
+                continue;
+            }
+            assert!(err.is_corrupted(), "{name}: invalid loose objects are corrupt");
+            if matches!(tail, Tail::TrailingBytes) {
+                let expected = std::fs::read_to_string(objects.join("fsck.error"))?;
+                assert_eq!(
+                    err.probable_cause().to_string().to_ascii_lowercase(),
+                    expected.trim_end(),
+                    "{name}: lookup diagnoses trailing bytes the same way as Git"
+                );
+            }
+            if size <= body.len() as u64 {
+                continue;
+            }
+            let sizes = err
+                .metadata()
+                .find(|metadata| metadata.get("expected").is_some())
+                .expect("a size mismatch records its byte counts");
+            assert_eq!(sizes["expected"], MetadataValue::from(size), "{name}: declared size");
             assert_eq!(
-                diagnostic.message,
-                format!(
-                    "Cannot store loose object of {size} bytes in memory: the object size cannot be represented in memory"
-                ),
-                "conversion diagnostics retain the full requested object size in prose"
-            );
-            insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&err, &[(&path.to_string_lossy(), "<object-path>")]), "unrepresentable sizes retain the failed integer conversion", @r#"
-            Could not read loose object, path="<object-path>"
-
-            Caused by:
-                0: Cannot store loose object of 18446744073709551615 bytes in memory: the object size cannot be represented in memory
-                1: out of range integral type conversion attempted
-            "#);
-            assert!(
-                err.probable_cause().is::<std::num::TryFromIntError>(),
-                "the actual integer-conversion error remains the cause"
-            );
-            assert_eq!(
-                diagnostic.class,
-                Some(Class::ResourceExhaustion(ResourceExhaustionKind::AllocationFailure)),
-                "the generic context classifies the unrepresentable object size"
-            );
-        } else {
-            assert_eq!(
-                diagnostic.message,
-                format!("Cannot store loose object of {size} bytes in memory"),
-                "reservation diagnostics retain the full requested object size in prose"
-            );
-            insta::assert_debug_snapshot!(gix_testtools::redact_debug_snapshot(&err, &[(&path.to_string_lossy(), "<object-path>")]), "impossible allocations retain the failed capacity reservation", @r#"
-            Could not read loose object, path="<object-path>"
-
-            Caused by:
-                0: Cannot store loose object of 18446744073709551615 bytes in memory
-                1: memory allocation failed because the computed capacity exceeded the collection's maximum
-            "#);
-            assert!(
-                err.probable_cause().is::<std::collections::TryReserveError>(),
-                "the actual capacity error remains the cause"
-            );
-            assert_eq!(
-                diagnostic.class, None,
-                "the real reservation error supplies its own classification"
+                sizes["actual"],
+                MetadataValue::from(body.len()),
+                "{name}: inflated size"
             );
         }
-        assert_eq!(
-            *err.metadata().next().expect("the lookup records its path"),
-            [("path".into(), MetadataValue::from(path.as_path()))]
-                .into_iter()
-                .collect::<gix_error::Metadata>(),
-            "the lookup retains only the native object path"
-        );
-        assert_eq!(err.metadata().count(), 1, "only the lookup path carries metadata");
-        assert!(
-            !err.is_corrupted() && !err.can_retry(),
-            "an unrepresentable allocation cannot be repaired by retrying"
-        );
-        assert_eq!(buf.capacity(), 0, "the test must not attempt an actual huge allocation");
         Ok(())
     }
 
@@ -839,4 +843,71 @@ cjHJZXWmV4CcRfmLsXzU8s2cR9A0DBvOxhPD1TlKC2JhBFXigjuL9U4Rbq9tdegB
             Ok(())
         }
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn shared_object_permissions_match_git_after_umask() -> crate::Result {
+    use gix_object::Write;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    for mask in [0o022, 0o077] {
+        if !gix_testtools::run_with_umask(mask)? {
+            continue;
+        }
+        for (setting, permissions) in [
+            ("false", gix_fs::SharedPermissions::Umask),
+            ("group", gix_fs::SharedPermissions::Group),
+            ("all", gix_fs::SharedPermissions::Everybody),
+            ("0640", gix_fs::SharedPermissions::Explicit(0o640)),
+            ("0660", gix_fs::SharedPermissions::Explicit(0o660)),
+        ] {
+            let dir = gix_testtools::tempfile::tempdir()?;
+            gix_testtools::git(
+                dir.path(),
+                &format!("-c core.sharedRepository={setting} init --bare git"),
+            )?;
+            let git_dir = dir.path().join("git");
+            fs::write(git_dir.join("input"), b"shared loose object")?;
+            let expected_blob_id = gix_testtools::git(&git_dir, "hash-object -w input")?;
+            let expected_blob_id = gix_hash::ObjectId::from_hex(expected_blob_id.trim().as_bytes())?;
+            let objects = dir.path().join("objects");
+            fs::create_dir(&objects)?;
+            let db = Store::at_opts(
+                &objects,
+                gix_testtools::object_hash(),
+                Options {
+                    shared_repository_permissions: permissions,
+                    ..Default::default()
+                },
+            );
+            let actual_blob_id = db.write_buf(gix_object::Kind::Blob, b"shared loose object")?;
+            assert_eq!(
+                actual_blob_id, expected_blob_id,
+                "sharing does not change object contents"
+            );
+            let actual = db.object_path(&actual_blob_id);
+            let expected =
+                Store::at(git_dir.join("objects"), gix_testtools::object_hash()).object_path(&expected_blob_id);
+            for (actual, expected) in [
+                (actual.as_path(), expected.as_path()),
+                (
+                    actual.parent().expect("fanout directory"),
+                    expected.parent().expect("fanout directory"),
+                ),
+            ] {
+                assert_eq!(
+                    fs::metadata(actual)?.permissions().mode() & 0o7777,
+                    fs::metadata(expected)?.permissions().mode() & 0o7777,
+                    "shared={setting}, umask={mask:o}: objects and fanout directories follow Git"
+                );
+            }
+            assert_eq!(
+                fs::metadata(&actual)?.permissions().mode() & 0o222,
+                0,
+                "shared immutable objects never gain write permission"
+            );
+        }
+    }
+    Ok(())
 }

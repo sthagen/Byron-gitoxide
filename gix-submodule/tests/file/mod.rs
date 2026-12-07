@@ -4,6 +4,88 @@ fn submodule(bytes: &str) -> gix_submodule::File {
     gix_submodule::File::from_bytes(bytes.as_bytes(), None, &Default::default()).expect("valid module")
 }
 
+#[test]
+fn rejects_settings_from_lines_git_rejects() -> TestResult {
+    for invalid in [
+        "x url = ../evil",
+        r#"[submodule "module"] x url = ../evil"#,
+        "br#anch = main",
+        "br #comment",
+        "br;comment",
+    ] {
+        let input = format!(
+            r#"[submodule "module"]
+                path = module
+                url = ../good
+                {invalid}
+            "#,
+        );
+        assert!(
+            gix_submodule::File::from_bytes(input.as_bytes(), None, &Default::default()).is_err(),
+            "invalid .gitmodules line {invalid:?} must prevent exposing any submodule settings"
+        );
+    }
+
+    for input in [
+        r#"[submodule "module"] url = ../good
+            path = module
+        "#,
+        r#"[submodule "module"] shallow
+            path = module
+            url = ../good
+        "#,
+    ] {
+        let modules = gix_submodule::File::from_bytes(input.as_bytes(), None, &Default::default())?;
+        assert_eq!(
+            modules.url("module".into())?.to_bstring(),
+            "../good",
+            "Git-compatible header-line settings and implicit booleans retain their URL"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_names_can_be_used_for_lookup() -> TestResult {
+    let mut modules = submodule(
+        r#"
+        [submodule.Foo]
+            path = legacy
+            url = https://example.com/legacy.git
+        [submodule "foo"]
+            path = merged
+        [submodule "Foo"]
+            path = modern
+            url = https://example.com/modern.git
+        "#,
+    );
+    assert_eq!(
+        modules.names().map(ToOwned::to_owned).collect::<Vec<_>>(),
+        ["foo", "Foo"],
+        "legacy names are canonical and deduplicated with equivalent quoted names"
+    );
+    for name in modules.names() {
+        assert!(modules.path(name).is_ok(), "every enumerated name resolves its path");
+    }
+    assert_eq!(
+        modules.name_by_path("merged".into())?,
+        Some("foo".into()),
+        "legacy [submodule.Foo] and quoted [submodule \"foo\"] share the canonical name foo, so the later quoted section supplies the path merged"
+    );
+    modules.append_submodule_overrides(&gix_config::File::try_from(
+        "
+        [submodule.FOO]
+            url = https://example.com/override.git
+        ",
+    )?)?;
+    assert_eq!(
+        modules.url("foo".into())?.to_bstring(),
+        "https://example.com/override.git",
+        "copied overrides use canonical names too"
+    );
+    Ok(())
+}
+
 mod is_active_platform {
     use crate::Result;
     use std::str::FromStr;
@@ -178,6 +260,95 @@ mod path {
     fn valid() -> gix_testtools::TestResult {
         let module = submodule("[submodule.a]\n path = relative/path/submodule");
         assert_eq!(module.path("a".into())?, "relative/path/submodule");
+        assert_eq!(
+            module.try_path("a".into())?,
+            Some("relative/path/submodule".into()),
+            "optional access preserves the configured path"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_path_is_optional_but_remains_required_by_path() -> gix_testtools::TestResult {
+        let module = submodule("[submodule.a]\n");
+        for name in ["a", "unknown"] {
+            assert_eq!(module.try_path(name.into())?, None, "absent path fields are optional");
+            assert!(
+                module
+                    .path(name.into())
+                    .expect_err("path() requires the field")
+                    .is_validation(),
+                "strict access continues to report a missing field"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn optional_path_rejects_invalid_values() -> gix_testtools::TestResult {
+        for field in ["path", "path =", "path = /outside", "path = ../outside"]
+            .into_iter()
+            .chain(cfg!(windows).then_some("path = C:outside"))
+        {
+            let module = submodule(&format!(
+                "[submodule.a]
+                    {field}
+                "
+            ));
+            let err = module
+                .try_path("a".into())
+                .expect_err("present but invalid paths are errors");
+            assert!(
+                err.is_validation(),
+                "{field}: validation errors must not become missing paths"
+            );
+            assert_eq!(
+                err.to_string(),
+                module
+                    .path("a".into())
+                    .expect_err("strict access also rejects the path")
+                    .to_string(),
+                "{field}: both accessors retain the same validation diagnostic"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn name_by_path_skips_missing_fields_but_propagates_invalid_ones() -> gix_testtools::TestResult {
+        for field in [
+            "url = ./unused",
+            "path",
+            "path =",
+            "path = /outside",
+            "path = ../outside",
+        ] {
+            let module = submodule(&format!(
+                "[submodule.unrelated]
+                    {field}
+                [submodule.module]
+                    path = module
+                "
+            ));
+            let found = module.name_by_path("module".into());
+            if field.starts_with("url") {
+                assert_eq!(
+                    found?,
+                    Some("module".into()),
+                    "pathless sections do not obstruct lookup"
+                );
+                assert_eq!(
+                    module.name_by_path("unknown".into())?,
+                    None,
+                    "unmatched paths are absent"
+                );
+            } else {
+                assert!(
+                    found.expect_err("invalid paths must not be skipped").is_validation(),
+                    "{field}: lookup preserves validation errors"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -590,3 +761,41 @@ mod append_submodule_overrides {
 }
 
 mod baseline;
+
+#[test]
+fn non_utf8_names_preserve_all_configuration_lookups() -> TestResult {
+    use bstr::ByteSlice;
+    use gix_submodule::config::{Branch, FetchRecurse, Ignore, Update};
+
+    let name = b"raw-\xff".as_bstr();
+    let bytes = b"[submodule \"raw-\xff\"]\npath = deps/raw\nurl = ../source\nupdate = rebase\nbranch = topic\nfetchRecurseSubmodules = on-demand\nignore = untracked\nshallow = true\n";
+    let file = gix_submodule::File::from_bytes(bytes, None, &Default::default())?;
+    assert_eq!(file.names().collect::<Vec<_>>(), [name], "names retain their bytes");
+    assert_eq!(
+        file.path(name)?,
+        "deps/raw",
+        "paths are looked up with the literal name"
+    );
+    assert_eq!(file.url(name)?.to_bstring(), "../source");
+    assert_eq!(file.update(name)?, Some(Update::Rebase));
+    assert_eq!(file.branch(name)?, Some(Branch::Name("topic".into())));
+    assert_eq!(file.fetch_recurse(name)?, Some(FetchRecurse::OnDemand));
+    assert_eq!(file.ignore(name)?, Some(Ignore::Untracked));
+    assert_eq!(file.shallow(name)?, Some(true));
+    assert_eq!(file.name_by_path("deps/raw".into())?, Some(name));
+
+    let config = gix_config::File::from_bytes_no_includes(
+        b"[submodule \"raw-\xff\"]
+active = true
+url = ../override
+",
+        gix_config::file::Metadata::default(),
+        Default::default(),
+    )?;
+    let mut active = file.is_active_platform(&config, Default::default())?;
+    assert!(
+        active.is_active(&config, name, &mut |_, _, _, _| false)?,
+        "explicit activity uses the literal submodule name"
+    );
+    Ok(())
+}

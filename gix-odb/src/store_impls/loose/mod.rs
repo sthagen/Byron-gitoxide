@@ -6,22 +6,26 @@ use std::path::{Path, PathBuf};
 /// Options for use in [`Store::at_opts()`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
-    /// The maximum size of a single allocation caused by user-controlled loose object data.
-    ///
-    /// If `None`, no additional limit is enforced.
-    pub alloc_limit_bytes: Option<usize>,
     /// The compression level to use when writing loose objects.
     ///
     /// Git uses [`Compression::BEST_SPEED`](gix_zlib::Compression::BEST_SPEED) unless configured otherwise with
     /// `core.looseCompression` or `core.compression`.
     pub compression: gix_zlib::Compression,
+    /// The parsed `core.sharedRepository` policy for new loose objects and fanout directories.
+    ///
+    /// Defaults to [`gix_fs::SharedPermissions::Umask`]. Objects remain read-only.
+    pub shared_repository_permissions: gix_fs::SharedPermissions,
+    /// Maximum decode workspace in bytes, counting only the inflated loose object body.
+    /// Defaults to `None`, which imposes no explicit limit.
+    pub max_decode_workspace_bytes: Option<u64>,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Options {
-            alloc_limit_bytes: None,
             compression: gix_zlib::Compression::BEST_SPEED,
+            shared_repository_permissions: gix_fs::SharedPermissions::Umask,
+            max_decode_workspace_bytes: None,
         }
     }
 }
@@ -33,10 +37,10 @@ pub struct Store {
     pub(crate) path: PathBuf,
     /// The kind of hash we should assume during iteration and when writing new objects.
     pub(crate) object_hash: gix_hash::Kind,
-    /// The maximum size of a single allocation caused by user-controlled loose object data.
-    pub(crate) alloc_limit_bytes: Option<usize>,
     /// The compression level to use when writing loose objects.
     pub(crate) compression: gix_zlib::Compression,
+    pub(crate) shared_repository_permissions: gix_fs::SharedPermissions,
+    pub(crate) max_decode_workspace_bytes: Option<u64>,
 }
 
 /// Initialization
@@ -56,18 +60,20 @@ impl Store {
     ///
     /// In a git repository, this would be `.git/objects`.
     ///
-    /// Use `object_hash` to specify the db’s hash and `options` to configure allocation limits and
-    /// compression level.
+    /// Use `object_hash` to specify the db’s hash and `options` to configure compression, permissions, and the decode
+    /// workspace limit.
     pub fn at_opts(objects_directory: impl Into<PathBuf>, object_hash: gix_hash::Kind, options: Options) -> Store {
         let Options {
-            alloc_limit_bytes,
             compression,
+            shared_repository_permissions,
+            max_decode_workspace_bytes,
         } = options;
         Store {
             path: objects_directory.into(),
             object_hash,
-            alloc_limit_bytes,
             compression,
+            shared_repository_permissions,
+            max_decode_workspace_bytes,
         }
     }
 
@@ -82,12 +88,15 @@ impl Store {
     }
 }
 
-fn hash_path(id: &gix_hash::oid, mut root: PathBuf) -> PathBuf {
+/// Return the loose-object path for `id` beneath the objects directory `root`.
+fn hash_path(id: &gix_hash::oid, root: &Path) -> PathBuf {
     let mut hex = gix_hash::Kind::hex_buf();
     let hex = id.hex_to_buf(hex.as_mut());
-    root.push(&hex[..2]);
-    root.push(&hex[2..]);
-    root
+    let mut path = PathBuf::with_capacity(root.as_os_str().len() + hex.len() + 2 /* path separators */);
+    path.as_mut_os_string().push(root.as_os_str());
+    path.push(&hex[..2]);
+    path.push(&hex[2..]);
+    path
 }
 
 mod find;

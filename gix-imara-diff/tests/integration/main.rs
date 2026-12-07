@@ -1,4 +1,6 @@
+use std::fmt::Write;
 use std::mem::swap;
+use std::path::Path;
 
 use expect_test::expect;
 // use git::bstr::BStr;
@@ -33,9 +35,14 @@ mod fuzzed {
             after_str,
         }: ComprehensiveDiffInput<'_>,
     ) {
-        let input = InternedInput::new(before, after);
+        let mut input = InternedInput::new(before, after);
 
         for algorithm in [Algorithm::Histogram, Algorithm::Myers, Algorithm::MyersMinimal] {
+            // Keep quadratic minimal diffs within the fuzz timeout.
+            if algorithm == Algorithm::MyersMinimal {
+                input.before.truncate(512);
+                input.after.truncate(512);
+            }
             let mut diff = Diff::compute(algorithm, &input);
 
             let _ = diff.count_additions();
@@ -75,9 +82,7 @@ mod fuzzed {
         let expected = Duration::from_secs(3);
         assert!(
             elapsed < expected,
-            "clusterfuzz regression took {:?}, expected less than {:?}",
-            elapsed,
-            expected
+            "clusterfuzz regression took {elapsed:?}, expected less than {expected:?}"
         );
     }
 }
@@ -672,32 +677,32 @@ fn postprocess() {
 /// frequent, it is not discarded because it is bounded by unmatched runs that are short, which
 /// is offset by Git counting the line twice. Counting it only once would cause it to be discarded.
 #[test]
-fn a_frequent_line_between_short_unmatched_runs_is_kept() {
-    fn file(tag: &str) -> String {
+fn a_frequent_line_between_short_unmatched_runs_is_kept() -> gix_testtools::TestResult {
+    fn file(tag: &str) -> gix_testtools::TestResult<String> {
         // The first and last lines differ so that stripping the common prefix and postfix leaves
         // the blank lines in the region, which is what makes an empty line frequent here. The
         // unmatched runs are bounded by non-blank shared lines, so nothing else inside them is.
         let mut out = format!("first line, {tag}\n");
         for i in 0..8 {
-            out.push_str(&format!("shared line {i}\n\n"));
+            writeln!(out, "shared line {i}\n")?;
         }
         out.push_str("anchor above\n");
         for i in 0..3 {
-            out.push_str(&format!("only in {tag} {i}\n"));
+            writeln!(out, "only in {tag} {i}")?;
         }
         out.push('\n');
         for i in 3..6 {
-            out.push_str(&format!("only in {tag} {i}\n"));
+            writeln!(out, "only in {tag} {i}")?;
         }
         out.push_str("anchor below\n");
         for i in 8..16 {
-            out.push_str(&format!("shared line {i}\n\n"));
+            writeln!(out, "shared line {i}\n")?;
         }
-        out.push_str(&format!("last line, {tag}\n"));
-        out
+        writeln!(out, "last line, {tag}")?;
+        Ok(out)
     }
 
-    let (before, after) = (file("old"), file("new"));
+    let (before, after) = (file("old")?, file("new")?);
     let input = InternedInput::new(before.as_str(), after.as_str());
     let diff = Diff::compute(Algorithm::Myers, &input);
     let changed = diff.hunks().fold((0, 0), |(removed, inserted), hunk| {
@@ -708,6 +713,7 @@ fn a_frequent_line_between_short_unmatched_runs_is_kept() {
         (8, 8),
         "the blank line between the two unmatched runs should still be matched, just like `git diff --no-index --numstat`"
     );
+    Ok(())
 }
 
 #[test]
@@ -744,4 +750,220 @@ old end
         (10, 10),
         "the blank line between the unmatched runs should still be matched, just like `git diff --no-index --numstat`"
     );
+}
+
+/// Git counts how often each line occurs in the *whole* of both files before it trims their common
+/// prefix and postfix, and derives its frequency limit from their full lengths, too. Only the lines
+/// between the trimmed ends are then judged by those numbers.
+#[test]
+fn line_frequency_is_counted_across_the_common_prefix_and_postfix() -> gix_testtools::TestResult {
+    assert_myers_matches_git("whole-file-frequency", Algorithm::Myers, (9, 9))?;
+    assert_myers_matches_git("whole-file-frequency", Algorithm::MyersMinimal, (8, 8))
+}
+
+/// Once the cost of a split reaches its limit, Git settles for the furthest reaching path.
+/// `xdl_split()` numbers the cost from 1 and gives up as soon as it reaches the limit, so a search
+/// that numbered it from 0 ran one round longer and picked a different split.
+#[test]
+fn an_expensive_split_gives_up_after_as_many_rounds_as_git() -> gix_testtools::TestResult {
+    assert_myers_matches_git("expensive-split", Algorithm::Myers, (286, 286))
+}
+
+#[test]
+fn an_expensive_minimal_split_keeps_searching_until_the_optimum_is_found() -> gix_testtools::TestResult {
+    assert_myers_matches_git("expensive-minimal-split", Algorithm::MyersMinimal, (271, 271))
+}
+
+#[test]
+fn trivial_myers_changes_match_git() -> gix_testtools::TestResult {
+    for (case, additions) in [
+        ("trivial-empty", 0),
+        ("trivial-identical", 0),
+        ("trivial-empty-file", 2),
+        ("trivial-prepend", 1),
+        ("trivial-append", 1),
+        ("trivial-middle", 2),
+        ("trivial-repeated", 1),
+        ("trivial-frequent", 9),
+        ("trivial-no-final-newline", 1),
+    ] {
+        for algorithm in [Algorithm::Myers, Algorithm::MyersMinimal] {
+            assert_myers_matches_git(case, algorithm, (0, additions))?;
+            assert_myers_matches_git(&format!("{case}-reversed"), algorithm, (additions, 0))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn near_trivial_myers_changes_still_need_preprocessing() -> gix_testtools::TestResult {
+    for algorithm in [Algorithm::Myers, Algorithm::MyersMinimal] {
+        for (case, expected) in [
+            ("near-miss-newline", (1, 2)),
+            ("near-miss-kept-anchor", (0, 6)),
+            (
+                "near-miss-pruned-anchor",
+                if algorithm == Algorithm::Myers { (1, 8) } else { (0, 7) },
+            ),
+        ] {
+            assert_myers_matches_git(case, algorithm, expected)?;
+            assert_myers_matches_git(&format!("{case}-reversed"), algorithm, (expected.1, expected.0))?;
+        }
+    }
+    Ok(())
+}
+
+fn assert_myers_matches_git(case: &str, algorithm: Algorithm, expected: (u32, u32)) -> gix_testtools::TestResult {
+    // Git 2.50 disabled frequency pruning for `--minimal`.
+    let Some(root) = gix_testtools::scripted_fixture_read_only_with_git_version("make_myers_baseline.sh", |version| {
+        version >= (2, 50, 0)
+    })?
+    else {
+        return Ok(());
+    };
+    let root = root.join(case);
+    let before = std::fs::read_to_string(root.join("old"))?;
+    let after = std::fs::read_to_string(root.join("new"))?;
+    let baseline = std::fs::read_to_string(root.join(format!("{algorithm:?}.numstat")))?;
+    let git_counts = if baseline.is_empty() {
+        (0, 0)
+    } else {
+        let mut fields = baseline.split('\t');
+        let additions: u32 = fields.next().expect("Git numstat contains additions").parse()?;
+        let removals: u32 = fields.next().expect("Git numstat contains removals").parse()?;
+        (removals, additions)
+    };
+    assert_eq!(
+        git_counts, expected,
+        "{case}: Git's {algorithm:?} baseline must retain the regression's expected edit counts"
+    );
+
+    let git_hunks = std::fs::read_to_string(root.join(format!("{algorithm:?}.hunks")))?
+        .lines()
+        .map(|line| {
+            let (before, after) = line.split_once(' ').expect("Git hunk header contains both ranges");
+            Ok(gix_imara_diff::Hunk {
+                before: git_hunk_range(before)?,
+                after: git_hunk_range(after)?,
+            })
+        })
+        .collect::<gix_testtools::TestResult<Vec<_>>>()?;
+
+    let input = InternedInput::new(before.as_str(), after.as_str());
+    // Seed both change arrays so an early return must clear stale flags, including for identical inputs.
+    let mut reused = Diff::compute(algorithm, &InternedInput::new("old\nold\n", "new\nnew\n"));
+    reused.compute_with(algorithm, &input.before, &input.after, input.interner.num_tokens());
+    for (storage, mut diff) in [("fresh", Diff::compute(algorithm, &input)), ("reused", reused)] {
+        assert_eq!(
+            (diff.count_removals(), diff.count_additions()),
+            git_counts,
+            "{case}: {algorithm:?} with {storage} storage must match Git's removal and addition counts"
+        );
+        // Even --no-indent-heuristic compacts changes; compare equivalent postprocessing.
+        diff.postprocess_no_heuristic(&input);
+        assert_eq!(
+            diff.hunks().collect::<Vec<_>>(),
+            git_hunks,
+            "{case}: {algorithm:?} with {storage} storage must match Git's exact hunk placement"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn histogram_skips_occurrences_up_to_the_end_of_the_match_in_the_old_file() -> gix_testtools::TestResult {
+    assert_histogram_matches_git("skip-after-match")
+}
+
+#[test]
+fn histogram_anchors_on_lines_with_up_to_64_occurrences() -> gix_testtools::TestResult {
+    assert_histogram_matches_git("occurrence-limit")
+}
+
+#[test]
+fn histogram_skips_seeds_with_more_than_65_occurrences() -> gix_testtools::TestResult {
+    assert_histogram_matches_git("occurrence-seed-limit")?;
+    assert_histogram_matches_git("occurrence-overflow")
+}
+
+#[test]
+fn histogram_preserves_hunks_before_a_repetitive_tail() -> gix_testtools::TestResult {
+    assert_histogram_matches_git("repetitive-tail")?;
+    assert_histogram_matches_git("alternating-tail")?;
+    assert_histogram_matches_git("mixed-frequency-tail")?;
+    assert_histogram_matches_git("paired-tail")
+}
+
+#[test]
+fn histogram_preserves_hunks_around_a_common_block_before_a_terminal_edit() -> gix_testtools::TestResult {
+    assert_histogram_matches_git("shifted-paired-tail")?;
+    assert_histogram_matches_git("terminal-anchor")?;
+    assert_histogram_matches_git("clipped-block")
+}
+
+#[test]
+fn histogram_does_not_strip_the_common_prefix_and_suffix() -> gix_testtools::TestResult {
+    assert_histogram_matches_git("common-ends")
+}
+
+#[test]
+fn histogram_diffs_a_shifted_change_group_again() -> gix_testtools::TestResult {
+    let case = "rediff-after-slide";
+    let Some(root) = gix_testtools::scripted_fixture_read_only_with_args_with_git_version(
+        "make_histogram_baseline.sh",
+        [case],
+        |version| version >= (2, 54, 0),
+    )?
+    else {
+        return Ok(());
+    };
+    assert_histogram_hunks_match_git(&root, case)
+}
+
+fn assert_histogram_matches_git(case: &str) -> gix_testtools::TestResult {
+    let root = gix_testtools::scripted_fixture_read_only("make_histogram_baseline.sh")?;
+    assert_histogram_hunks_match_git(&root, case)
+}
+
+fn assert_histogram_hunks_match_git(root: &Path, case: &str) -> gix_testtools::TestResult {
+    for case in [case.to_owned(), format!("{case}-reversed")] {
+        let case_root = root.join(&case);
+        let before = std::fs::read_to_string(case_root.join("old"))?;
+        let after = std::fs::read_to_string(case_root.join("new"))?;
+        let input = InternedInput::new(before.as_str(), after.as_str());
+        for (baseline, indent_heuristic) in [("NoHeuristic", false), ("IndentHeuristic", true)] {
+            let git_hunks = std::fs::read_to_string(case_root.join(format!("{baseline}.hunks")))?
+                .lines()
+                .map(|line| {
+                    let (before, after) = line.split_once(' ').expect("Git hunk header contains both ranges");
+                    Ok(gix_imara_diff::Hunk {
+                        before: git_hunk_range(before)?,
+                        after: git_hunk_range(after)?,
+                    })
+                })
+                .collect::<gix_testtools::TestResult<Vec<_>>>()?;
+            let mut diff = Diff::compute(Algorithm::Histogram, &input);
+            if indent_heuristic {
+                diff.postprocess_lines(&input);
+            } else {
+                diff.postprocess_no_heuristic(&input);
+            }
+            assert_eq!(
+                diff.hunks().collect::<Vec<_>>(),
+                git_hunks,
+                "{case}: histogram with {baseline} must match Git's exact hunk placement"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn git_hunk_range(range: &str) -> gix_testtools::TestResult<std::ops::Range<u32>> {
+    let range = &range[1..]; // Strip the '-' or '+' sign.
+    let (start, len) = range.split_once(',').unwrap_or((range, "1"));
+    let start: u32 = start.parse()?;
+    let len: u32 = len.parse()?;
+    // Empty Git ranges name the preceding line; nonempty ranges use one-based line numbers.
+    let start = start - u32::from(len != 0);
+    Ok(start..start + len)
 }

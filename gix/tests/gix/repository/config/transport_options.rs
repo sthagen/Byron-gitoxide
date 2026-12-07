@@ -3,6 +3,7 @@
     feature = "blocking-http-transport-curl"
 ))]
 mod http {
+    use gix::bstr::{BStr, BString, ByteSlice};
     use gix_transport::client::blocking_io::http::options::{
         FollowRedirects, HttpVersion, ProxyAuthMethod, SslVersion, SslVersionRangeInclusive,
     };
@@ -11,11 +12,11 @@ mod http {
 
     fn http_options(
         repo: &gix::Repository,
-        remote_name: Option<&str>,
+        remote_name: Option<&BStr>,
         url: &str,
     ) -> gix_transport::client::blocking_io::http::Options {
         let opts = repo
-            .transport_options(url, remote_name.map(Into::into))
+            .transport_options(url, remote_name)
             .expect("valid configuration")
             .expect("configuration available for http");
         opts.downcast_ref::<gix_transport::client::blocking_io::http::Options>()
@@ -31,11 +32,102 @@ mod http {
             proxy_auth_method,
             follow_redirects,
             ..
-        } = http_options(&repo, Some("origin"), "https://example.com/does/not/matter");
+        } = http_options(&repo, Some("origin".into()), "https://example.com/does/not/matter");
 
         assert_eq!(proxy_auth_method, ProxyAuthMethod::Negotiate);
         assert_eq!(proxy.as_deref(), Some("http://overridden"));
         assert_eq!(follow_redirects, FollowRedirects::Initial);
+    }
+
+    #[test]
+    fn remote_overrides_match_exact_subsection_bytes() {
+        let repo = repo_opts("http-remote-override", |opts| {
+            opts.config_overrides([
+                BString::from(b"remote.team/\xff.proxy=byte-exact".as_slice()),
+                BString::from(b"remote.team/\xff.proxyAuthMethod=negotiate".as_slice()),
+                BString::from("remote.team/\u{fffd}.proxy=lossy"),
+                BString::from("remote.team/\u{fffd}.proxyAuthMethod=digest"),
+            ])
+        });
+        let url = "https://example.com/does/not/matter";
+        let opts = http_options(&repo, Some(b"team/\xff".as_bstr()), url);
+        assert_eq!(
+            opts.proxy.as_deref(),
+            Some("http://byte-exact"),
+            "proxy lookup must not replace invalid UTF-8 in the subsection"
+        );
+        assert_eq!(
+            opts.proxy_auth_method,
+            ProxyAuthMethod::Negotiate,
+            "proxy authentication lookup must also use the exact bytes"
+        );
+
+        let opts = http_options(&repo, None, url);
+        assert_eq!(
+            opts.proxy.as_deref(),
+            Some("http://localhost:9090"),
+            "no subsection uses the HTTP proxy"
+        );
+        assert_eq!(
+            opts.proxy_auth_method,
+            ProxyAuthMethod::Basic,
+            "no subsection uses the HTTP auth method"
+        );
+    }
+
+    const SCOPED_URL: &str = "https://user@sub.example.test:443/Area/a%2fb/child";
+
+    #[test]
+    fn url_scoped_configuration_is_ranked_per_key() -> gix_testtools::TestResult {
+        let repo = repo("http-url-match");
+        let opts = http_options(&repo, None, SCOPED_URL);
+        let baseline = std::fs::read_to_string(
+            repo.workdir()
+                .expect("the fixture has a worktree")
+                .join("matched-http.git"),
+        )?;
+        assert_eq!(
+            [
+                opts.user_agent.unwrap_or_default(),
+                opts.proxy.unwrap_or_default(),
+                opts.low_speed_limit_bytes_per_second.to_string(),
+                (opts.follow_redirects == FollowRedirects::All).to_string(),
+                opts.ssl_verify.to_string(),
+            ]
+            .join("\n"),
+            baseline.trim_end(),
+            "scoped values, ties, and unscoped fallbacks agree with Git for each key"
+        );
+        assert_eq!(
+            opts.extra_headers,
+            ["X-Short: retained", "X-Path: first", "X-Path: second"],
+            "headers accumulate from equally or more specific entries in order, with empty values clearing earlier entries"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn environment_and_remote_overrides_keep_precedence_over_url_matches() -> gix_testtools::TestResult {
+        if gix_testtools::run_in_isolated_process()? {
+            return Ok(());
+        }
+        let _env = gix_testtools::Env::new().set("GIT_HTTP_USER_AGENT", "from-env");
+        let repo = repo_opts("http-url-match", |mut opts| {
+            opts.permissions.env.http_transport = gix_sec::Permission::Allow;
+            opts.config_overrides(["remote.origin.proxy=http://remote-proxy"])
+        });
+        let opts = http_options(&repo, Some("origin".into()), SCOPED_URL);
+        assert_eq!(
+            opts.user_agent.as_deref(),
+            Some("from-env"),
+            "the environment overrides the best HTTP URL match"
+        );
+        assert_eq!(
+            opts.proxy.as_deref(),
+            Some("http://remote-proxy"),
+            "the selected remote overrides the URL-scoped HTTP proxy"
+        );
+        Ok(())
     }
 
     #[test]

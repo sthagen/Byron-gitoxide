@@ -26,9 +26,11 @@ impl PrepareFetch {
     /// Set the remote's name to the given value after it was configured using the function provided via
     /// [`configure_remote()`](Self::configure_remote()).
     ///
+    /// The name is written to config and, in a non-bare clone, used under `refs/remotes/`.
+    /// It must be valid in that ref namespace; `.` and URLs are not accepted as names.
     /// If not set here, it defaults to `origin` or the value of `clone.defaultRemoteName`.
     pub fn with_remote_name(mut self, name: impl Into<BString>) -> Result<Self> {
-        self.remote_name = Some(crate::remote::name::validated(name)?);
+        self.remote_name = Some(crate::remote::Name::symbol(name)?);
         Ok(self)
     }
 
@@ -41,6 +43,9 @@ impl PrepareFetch {
     /// Apply the given configuration `values` right before readying the actual fetch from the remote.
     /// The configuration is marked with [source API](gix_config::Source::Api), and will not be written back, it's
     /// retained only in memory.
+    ///
+    /// For settings read at open time, such as object decode limits, pass overrides in the open options to
+    /// [`PrepareFetch::new()`][Self::new()] instead.
     pub fn with_in_memory_config_overrides(mut self, values: impl IntoIterator<Item = impl Into<BString>>) -> Self {
         self.config_overrides = values.into_iter().map(Into::into).collect();
         self
@@ -73,8 +78,7 @@ impl PrepareFetch {
     ///
     /// A revision is either `HEAD`, a full reference name like `refs/heads/main`, or a full object ID.
     /// No local or remote-tracking references are created and no fetch refspec is persisted.
-    /// It replaces any extra refspecs supplied with [`with_fetch_options()`](Self::with_fetch_options)
-    /// before fetching.
+    /// It replaces any extra refspecs supplied with `with_fetch_options()` before fetching.
     /// Setting `revision` to `Some(_)` clears a ref name previously set with [`with_ref_name()`](Self::with_ref_name).
     /// Passing `None` leaves the ref name unchanged.
     pub fn with_revision(mut self, revision: Option<impl Into<BString>>) -> Result<Self> {

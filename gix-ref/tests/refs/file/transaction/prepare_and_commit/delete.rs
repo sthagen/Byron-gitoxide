@@ -7,12 +7,47 @@ use crate::{
 };
 use gix_date::parse::TimeBuf;
 use gix_lock::acquire::Fail;
+use gix_object::bstr::ByteSlice;
 use gix_ref::{
     FullName, Reference, Target,
     file::ReferenceExt,
     transaction::{PreviousValue, RefEdit, RefLog},
 };
 use gix_testtools::TestResult;
+
+#[test]
+fn deleting_the_last_loose_reference_preserves_refs_directory_like_git() -> TestResult {
+    for (case, name) in [("flat", "refs/topic"), ("nested", "refs/heads/a/b/topic")] {
+        let fixture = crate::scripted_fixture_writable("keep_refs_directory.sh")?;
+        let git_dir = fixture.path().join(format!("delete-{case}/.git"));
+        let expected_git_dir = fixture.path().join(format!("git-delete-{case}/.git"));
+        assert!(
+            expected_git_dir.join("refs").is_dir(),
+            "{case}: Git preserves the refs root"
+        );
+        let store = gix_ref::file::Store::at(git_dir.clone(), crate::fixture_hash_kind());
+        store
+            .transaction()
+            .prepare(
+                [RefEdit::delete(name.try_into()?, PreviousValue::MustExist)],
+                Fail::Immediately,
+                Fail::Immediately,
+            )?
+            .commit(None)?;
+        assert!(store.try_find(name)?.is_none(), "{case}: the reference was deleted");
+        assert!(
+            git_dir.join("refs").is_dir(),
+            "{case}: deletion must preserve the refs root"
+        );
+        assert_eq!(
+            std::fs::read_dir(git_dir.join("refs"))?.count(),
+            0,
+            "{case}: no reference, lock, or empty descendant directories remain"
+        );
+        gix_discover::is_git(&git_dir)?;
+    }
+    Ok(())
+}
 
 #[test]
 fn delete_a_ref_which_is_gone_succeeds() -> TestResult {
@@ -359,6 +394,7 @@ fn packed_refs_are_consulted_when_determining_previous_value_of_ref_to_be_delete
         store.open_packed_buffer()?.expect("packed").try_find("main")?.is_some(),
         "packed main is available"
     );
+    let packed_before = std::fs::read(store.packed_refs_path())?;
 
     let old_id = hex_to_id("134385f6d781b7e97062102c6a483440bfda2a03");
     let edits = store
@@ -376,6 +412,126 @@ fn packed_refs_are_consulted_when_determining_previous_value_of_ref_to_be_delete
     assert_eq!(edits.len(), 1, "an edit was performed in the packed refs store");
     let packed = store.open_packed_buffer()?.expect("packed ref present");
     assert!(packed.try_find("main")?.is_none(), "no main present after deletion");
+
+    let expected: Vec<u8> = packed_before
+        .split_inclusive(|b| *b == b'\n')
+        .filter(|line| !line.ends_with(b" refs/heads/main\n"))
+        .flatten()
+        .copied()
+        .collect();
+    assert_eq!(
+        std::fs::read(store.packed_refs_path())?.as_bstr(),
+        expected.as_bstr(),
+        "all other records, including peeled tag lines, are preserved byte for byte"
+    );
+    Ok(())
+}
+
+#[test]
+fn rewriting_packed_refs_preserves_peel_coverage() -> TestResult {
+    for (input_header, traits, name) in [
+        ("", "sorted", "refs/tags/annotated"),
+        ("# pack-refs with: peeled \n", "peeled sorted", "refs/custom/annotated"),
+    ] {
+        let (_keep, store) = store_writable("make_packed_ref_repository.sh")?;
+        let packed = store.open_packed_buffer()?.expect("fixture has packed refs");
+        let tag_id = packed.find("refs/tags/dt1")?.target();
+        let commit_id = packed.find("refs/heads/main")?.target();
+        let removed = format!("{commit_id} refs/heads/main\n");
+        let retained = format!("{tag_id} {name}\n");
+        let path = store.packed_refs_path();
+        std::fs::write(&path, [input_header, &removed, &retained].concat())?;
+
+        let show_ref = "show-ref --dereference annotated";
+        let git_before = gix_testtools::git(store.git_dir(), show_ref)?;
+        assert!(git_before.contains("^{}"), "Git peels {name} from the original file");
+
+        store
+            .transaction()
+            .prepare(
+                [RefEdit::delete("refs/heads/main".try_into()?, PreviousValue::MustExist)],
+                Fail::Immediately,
+                Fail::Immediately,
+            )?
+            .commit(None)?;
+
+        assert_eq!(
+            std::fs::read_to_string(path)?,
+            format!("# pack-refs with: {traits} \n{retained}"),
+            "rewriting preserves the peel coverage and unchanged record for {name}"
+        );
+        assert_eq!(
+            gix_testtools::git(store.git_dir(), show_ref)?,
+            git_before,
+            "Git still peels {name} after the rewrite"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn deleting_packed_refs_normalizes_crlf_records_for_git() -> TestResult {
+    for name in ["refs/heads/main", "refs/remotes/origin/main"] {
+        for (ref_ending, peeled_ending) in [
+            (b"\r\n".as_slice(), b"\r\n".as_slice()),
+            (b"\r\n".as_slice(), b"\n".as_slice()),
+            (b"\n".as_slice(), b"\r\n".as_slice()),
+        ] {
+            let (_keep, store) = store_writable("make_packed_ref_repository.sh")?;
+            let show_refs = "show-ref --verify --dereference refs/heads/A refs/tags/dt1";
+            let git_before = gix_testtools::git(store.git_dir(), show_refs)?;
+            let packed_before = std::fs::read(store.packed_refs_path())?;
+            let with_crlf: Vec<u8> = packed_before
+                .split_inclusive(|b| *b == b'\n')
+                .flat_map(|line| {
+                    line.replace(
+                        b"\n",
+                        if line.starts_with(b"^") {
+                            peeled_ending
+                        } else {
+                            ref_ending
+                        },
+                    )
+                })
+                .collect();
+            std::fs::write(store.packed_refs_path(), with_crlf)?;
+
+            store
+                .transaction()
+                .prepare(
+                    [RefEdit::delete(name.try_into()?, PreviousValue::MustExist)],
+                    Fail::Immediately,
+                    Fail::Immediately,
+                )?
+                .commit(None)?;
+
+            let git_after = gix_testtools::git_command(store.git_dir())
+                .args(["show-ref", "--verify", "--dereference", "refs/heads/A", "refs/tags/dt1"])
+                .output()?;
+            assert!(
+                git_after.status.success(),
+                "Git can read retained refs and their peeled targets after deleting {name}: {}",
+                git_after.stderr.as_bstr()
+            );
+            assert_eq!(
+                git_after.stdout.as_bstr(),
+                git_before.as_bytes().as_bstr(),
+                "retained targets match"
+            );
+            let deleted_suffix = format!(" {name}\n");
+            let expected: Vec<u8> = packed_before
+                .split_inclusive(|b| *b == b'\n')
+                .filter(|line| !line.ends_with(deleted_suffix.as_bytes()))
+                .flatten()
+                .copied()
+                .collect();
+            assert_eq!(
+                std::fs::read(store.packed_refs_path())?.as_bstr(),
+                expected.as_bstr(),
+                "retained records and peeled lines use LF after deleting {name}"
+            );
+        }
+    }
     Ok(())
 }
 

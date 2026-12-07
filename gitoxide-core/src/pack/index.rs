@@ -1,4 +1,4 @@
-use std::{fs, io, path::PathBuf, str::FromStr, sync::atomic::AtomicBool};
+use std::{fs, io, path::PathBuf, str::FromStr};
 
 use gix::{
     NestedProgress, Result,
@@ -48,11 +48,11 @@ impl From<IterationMode> for pack::data::input::Mode {
     }
 }
 
-pub struct Context<'a, W: io::Write> {
+pub struct Context<W: io::Write, Interrupt> {
     pub thread_limit: Option<usize>,
     pub iteration_mode: IterationMode,
     pub format: OutputFormat,
-    pub should_interrupt: &'a AtomicBool,
+    pub should_interrupt: Interrupt,
     pub out: W,
     pub object_hash: gix::hash::Kind,
 }
@@ -78,14 +78,15 @@ pub fn from_pack(
     pack: PathOrRead,
     directory: Option<PathBuf>,
     mut progress: impl NestedProgress + 'static,
-    ctx: Context<'static, impl io::Write>,
+    ctx: Context<impl io::Write, impl Fn() -> bool + Send + Sync + 'static>,
 ) -> Result<()> {
     let options = pack::bundle::write::Options {
         thread_limit: ctx.thread_limit,
         iteration_mode: ctx.iteration_mode.into(),
         index_version: pack::index::Version::default(),
-        alloc_limit_bytes: None,
         compression: gix::zlib::Compression::BEST_SPEED,
+        shared_repository_permissions: gix::fs::SharedPermissions::Umask,
+        decode_limits: Default::default(),
     };
     let out = ctx.out;
     let format = ctx.format;

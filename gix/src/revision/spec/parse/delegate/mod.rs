@@ -130,8 +130,8 @@ impl<'repo> Delegate<'repo> {
         let inner = kind_to_spec(self.kind, range).map_err(|err| err.chain_all(self.delayed_errors).into_error())?;
         Ok(crate::revision::Spec {
             path: self.paths[0].take().or(self.paths[1].take()),
-            first_ref: self.refs[0].take(),
-            second_ref: self.refs[1].take(),
+            first_ref: self.refs[0].take().map(|r| r.attach(self.repo)),
+            second_ref: self.refs[1].take().map(|r| r.attach(self.repo)),
             inner,
             repo: self.repo,
         })
@@ -239,7 +239,8 @@ impl Delegate<'_> {
         for (r, obj) in self.refs.iter().zip(self.objs.iter_mut()) {
             if let (Some(ref_), obj_opt @ None) = (r, obj)
                 && let Some(id) = ref_.target.try_id().map(ToOwned::to_owned).or_else(|| {
-                    match ref_.clone().attach(repo).peel_to_id() {
+                    // Preserve object lookup errors without peeling tag targets.
+                    match ref_.clone().attach(repo).follow_to_object().and_then(|id| id.object()) {
                         Err(err) => {
                             self.delayed_errors.push(
                                 error::with_missing_reference(err.raise_erased())
@@ -251,7 +252,7 @@ impl Delegate<'_> {
                             );
                             None
                         }
-                        Ok(id) => Some(id.detach()),
+                        Ok(obj) => Some(obj.id),
                     }
                 })
             {

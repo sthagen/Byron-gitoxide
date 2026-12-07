@@ -1,4 +1,4 @@
-use std::{io::BufWriter, path::PathBuf, sync::atomic::AtomicBool};
+use std::{io::BufWriter, path::PathBuf};
 
 use gix::{
     NestedProgress, Result,
@@ -12,10 +12,9 @@ pub const PROGRESS_RANGE: std::ops::RangeInclusive<u8> = 1..=3;
 pub fn verify(
     multi_index_path: PathBuf,
     mut progress: impl NestedProgress + 'static,
-    should_interrupt: &AtomicBool,
+    should_interrupt: &(dyn Fn() -> bool + Sync),
 ) -> Result<()> {
-    gix::odb::pack::multi_index::File::at(multi_index_path, None)?
-        .verify_integrity_fast(&mut progress, should_interrupt)?;
+    gix::odb::pack::multi_index::File::at(multi_index_path)?.verify_integrity_fast(&mut progress, should_interrupt)?;
     Ok(())
 }
 
@@ -23,14 +22,15 @@ pub fn create(
     index_paths: Vec<PathBuf>,
     output_path: PathBuf,
     mut progress: impl NestedProgress + 'static,
-    should_interrupt: &AtomicBool,
+    should_interrupt: &(dyn Fn() -> bool + Sync),
     object_hash: gix::hash::Kind,
+    shared_repository_permissions: gix::fs::SharedPermissions,
 ) -> Result<()> {
     let mut out = BufWriter::new(gix::lock::File::acquire_to_update_resource(
         output_path,
         gix::lock::acquire::Fail::Immediately,
         None,
-        0,
+        shared_repository_permissions,
     )?);
     gix::odb::pack::multi_index::write_from_index_paths(
         index_paths,
@@ -68,7 +68,7 @@ pub fn info(
     }
     #[cfg(feature = "serde")]
     {
-        let file = gix::odb::pack::multi_index::File::at(&multi_index_path, None)?;
+        let file = gix::odb::pack::multi_index::File::at(&multi_index_path)?;
         serde_json::to_writer_pretty(
             out,
             &info::Statistics {
@@ -87,7 +87,7 @@ pub fn entries(multi_index_path: PathBuf, format: OutputFormat, mut out: impl st
     if format != OutputFormat::Human {
         bail!(gix::error::unsupported("Only human format is supported right now"));
     }
-    let file = gix::odb::pack::multi_index::File::at(multi_index_path, None)?;
+    let file = gix::odb::pack::multi_index::File::at(multi_index_path)?;
     for entry in file.iter() {
         let entry = entry?;
         writeln!(out, "{} {} {}", entry.oid, entry.pack_index, entry.pack_offset).or_error()?;

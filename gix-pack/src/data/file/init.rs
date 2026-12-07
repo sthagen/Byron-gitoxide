@@ -1,9 +1,8 @@
-use gix_error::Result;
 use std::path::{Path, PathBuf};
 
-use gix_error::{ResultExt, bail, message};
+use gix_error::{Result, ResultExt, bail, message};
 
-use crate::data;
+use crate::{cache, data};
 
 /// Instantiation
 impl data::File<crate::MMap> {
@@ -12,9 +11,8 @@ impl data::File<crate::MMap> {
     /// The `object_hash` is a way to read (and write) the same file format with different hashes, as the hash kind
     /// isn't stored within the file format itself.
     ///
-    /// This constructor leaves allocation limiting disabled, allowing allocations of any size dictated by pack data.
-    /// Use [`Self::from_data()`] together with [`File::with_alloc_limit_bytes()`][crate::data::File::with_alloc_limit_bytes()]
-    /// when working with untrusted input.
+    /// Set per-entry and per-object limits with [`Self::with_decode_limits()`]. Use a separate process with OS resource limits
+    /// to contain the memory use of valid large objects.
     pub fn at(path: impl AsRef<Path>, object_hash: gix_hash::Kind) -> Result<Self> {
         Self::at_inner(path.as_ref(), object_hash)
     }
@@ -32,44 +30,32 @@ where
 {
     /// Instantiate a data file from `data` as assumed to be read or memory-mapped from `path`.
     ///
-    /// This constructor leaves allocation limiting disabled, allowing allocations of any size dictated by pack data.
-    /// Call [`File::with_alloc_limit_bytes()`][crate::data::File::with_alloc_limit_bytes()] before decoding entries from untrusted input.
+    /// Set per-entry and per-object limits with [`Self::with_decode_limits()`]. Use a separate process with OS resource limits
+    /// to contain the memory use of valid large objects.
     pub fn from_data(data: T, path: PathBuf, object_hash: gix_hash::Kind) -> Result<Self> {
         let hash_len = object_hash.len_in_bytes();
         let pack_len = data.len();
         let id = crc32fast::hash(path.as_os_str().to_string_lossy().as_bytes());
         if pack_len < data::header::SIZE + hash_len {
-            bail!(gix_error::corruption(format!(
-                "Pack data of size {pack_len} is too small for even an empty pack with shortest hash"
-            )));
+            bail!("Pack data of size {pack_len} is too small for even an empty pack with shortest hash".corrupted());
         }
         let (kind, num_objects) = data::header::decode(
             &data[..data::header::SIZE]
                 .try_into()
                 .expect("enough data after previous check"),
         )?;
+        if num_objects as u64 > (pack_len - data::header::SIZE - hash_len) as u64 {
+            bail!("Declared object count exceeds possible entries for pack size".corrupted());
+        }
         Ok(Self {
             data,
             path,
             id,
+            cache_id: cache::Id::allocate(),
             version: kind,
             num_objects,
             object_hash,
-            alloc_limit_bytes: None,
+            decode_limits: Default::default(),
         })
-    }
-
-    /// Configure the maximum size of a single allocation caused by user-controlled on-disk pack data.
-    ///
-    /// Use `None` to disable the limit, which is also the default.
-    ///
-    /// This is currently enforced when decoding pack entries and resolving delta chains.
-    /// The limit applies to the combined size of buffers that hold both work data and delta instructions.
-    /// Buffer growth uses exact reservations when a limit is set, and retains existing capacity.
-    /// Callers that allocate from pack metadata directly should consult [`File::alloc_limit_bytes()`][crate::data::File::alloc_limit_bytes]
-    /// and apply the same limit themselves.
-    pub fn with_alloc_limit_bytes(mut self, alloc_limit_bytes: Option<usize>) -> Self {
-        self.alloc_limit_bytes = alloc_limit_bytes;
-        self
     }
 }

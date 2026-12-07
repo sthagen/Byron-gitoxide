@@ -55,7 +55,7 @@ for path in "repo" "re:po" "re/po"; do
     tests+=("./$protocol:$host/~$path")
   done
   # SCP like urls
-  for host in "user@name@host" "user_name@host" "host" "[::1]" "[fe80::1%Eth0]"; do
+  for host in "user@name@host" "user_name@host" "host" "[::1]" "user@[::1]" "[fe80::1%Eth0]"; do
     tests+=("$host:$path")
     tests+=("$host:/~$path")
   done
@@ -85,6 +85,26 @@ tests+=(
   "ssh://host/%23fragment"
   "ssh://host/%252F"
   "git://host/a%2Fb"
+)
+# Non-HTTP transports keep the host's case, including after percent decoding.
+tests+=(
+  "User@C:/repo.git"
+  "ssh://MiXeDcase.xz/repo.git"
+  "ssh://MiXeDcase.xz:2222/repo.git"
+  "ssh://ex%41mple.xz/repo.git"
+  "ssh://[2001:DB8::A]/repo"
+  "ssh://[2001:DB8::A]:2222/repo"
+  "ssh://2001:DB8::A/repo"
+  "ssh://[FE80::A%25Eth0]/repo"
+  "User@[2001:DB8::A]:repo"
+  "git://ex%41mple.xz:9419/repo.git"
+  "git://[2001:DB8::A]/repo"
+)
+# Only brackets at the start of the host can hide colons from the SCP separator search.
+tests+=(
+  "foo[bar:baz]"
+  "team[ops@host:repo]"
+  "team[ops]@[::1]:repo"
 )
 tests_unix+=(
   "file:///repo"
@@ -124,6 +144,22 @@ do
   echo ";"
   git -C temp-repo fetch-pack --diag-url "$url"
 done | tee -a git-baseline.unix >>git-baseline.windows
+
+# A user-qualified IPv6 host without an SCP separator fails before Git emits a `Diag:` record.
+{
+  url="user@[::1]"
+  printf '%s\n' "$url"
+  LC_ALL=C git -C temp-repo fetch-pack --diag-url "$url" 2>&1 || :
+} >git-baseline.scp-missing-path
+
+# Keep known deviations separate from the parity baseline so a change on either side is visible.
+for url in "./user@[::1]" "[::1]" "user@[::1]:"
+do
+  printf '%s\n' "$url"
+  status=0
+  LC_ALL=C git -C temp-repo fetch-pack --diag-url "$url" 2>&1 || status=$?
+  printf 'Git exit: %s\n\n' "$status"
+done >git-baseline.scp-deviations
 
 # `fetch-pack --diag-url` rejects remote-helper syntax before reaching Git's remote-helper
 # dispatch. Use a minimal helper to record how Git splits `<helper>::<address>` instead.
@@ -173,5 +209,147 @@ do
   )
   printf '%s\n' "$block" | tee -a git-baseline.unix >>git-baseline.windows
 done
+
+# HTTP config uses Git's URL normalizer (url_normalize in http.c), unlike `credential fill`,
+# which reports the host as entered. Use the canonical URL as the value of a URL-scoped
+# option to record which URL Git matched, without making an HTTP request.
+while read -r url canonical
+do
+  printf '%s\t' "$url"
+  git -C temp-repo -c "http.$canonical.proxy=$canonical" config --get-urlmatch http.proxy "$url"
+done >git-baseline.http-host-case <<'EOF'
+http://MiXeDcase.xz/repo.git http://mixedcase.xz/repo.git
+https://MiXeDcase.xz/repo.git https://mixedcase.xz/repo.git
+http://[2001:DB8::A]/repo http://[2001:db8::a]/repo
+https://[2001:DB8::A]:8443/repo https://[2001:db8::a]:8443/repo
+EOF
+
+# Exercise Git's generic URL matcher (urlmatch.c) with an arbitrary config key, never a transport.
+# Without a global value, a nonmatch exits 1. For patterns Git cannot normalize, also
+# provide a global value to record that Git ignores the URL-scoped subsection.
+while read -r pattern url fallback
+do
+  case "$pattern" in ''|\#*) continue ;; esac
+  config=(-c "urlmatchbaseline.$pattern.value=matched")
+  if [[ $fallback == fallback ]]; then
+    config+=(-c urlmatchbaseline.value=fallback)
+  fi
+  status=0
+  result=$(git -C temp-repo "${config[@]}" config --get-urlmatch urlmatchbaseline.value "$url") || status=$?
+  case "$status:$result" in
+    0:matched|0:fallback) ;;
+    1:) result=no-match ;;
+    *)
+      printf 'Unexpected Git result for %s against %s: %s:%s\n' "$pattern" "$url" "$status" "$result" >&2
+      exit 1
+      ;;
+  esac
+  printf '%s\t%s\t%s\n' "$pattern" "$url" "$result"
+done >git-baseline.urlmatch <<'EOF'
+# Scheme and host fold even for SSH. Each wildcard consumes exactly one label.
+SSH://MiXeD.test/repo sSh://mixed.TEST/repo/sub
+ssh://*.MiXeD.test/repo ssh://one.mixed.test/repo
+ssh://*.mixed.test/repo ssh://mixed.test/repo
+ssh://*.mixed.test/repo ssh://two.one.mixed.test/repo
+ssh://api.*.mixed.test/repo ssh://api.one.mixed.test/repo
+ssh://*.mixed.*/repo ssh://one.mixed.test/repo
+ssh://on*.mixed.test/repo ssh://one.mixed.test/repo
+ssh://mixed.test./repo ssh://mixed.test/repo
+ssh://*.mixed.test/repo ssh://.mixed.test/repo
+
+# HTTP(S) default ports normalize away, but SSH has no default in urlmatch.c.
+http://example.test:080/repo http://example.test/repo
+https://example.test/repo https://example.test:0443/repo
+https://example.test/repo https://example.test:8443/repo
+https://example.test/repo http://example.test/repo
+ssh://mixed.test/repo ssh://mixed.test:22/repo
+ssh://[2001:DB8::A]:065535/repo ssh://[2001:db8::a]:65535/repo
+ssh://[2001:DB8::A]/repo ssh://[2001:db8:0:0:0:0:0:a]/repo
+file://:/repo file:///repo
+
+# Passwords do not participate, but a specified username must match exactly.
+https://User:one@example.test/repo https://User:two@example.test/repo
+https://User:one@example.test/repo https://User@example.test/repo
+https://User@example.test/repo https://user@example.test/repo
+https://User@example.test/repo https://example.test/repo
+https://example.test/repo https://User:two@example.test/repo
+https://@example.test/repo https://:password@example.test/repo
+https://@example.test/repo https://example.test/repo
+https://%41b(^):%70+d@example.test/repo https://Ab(%5E):other@example.test/repo
+https://A%3aB:one@example.test/repo https://A:B@example.test/repo
+
+# Compare normalized path prefixes at slash boundaries, without decoding escaped delimiters.
+https://example.test/repo/ https://example.test/repo
+https://example.test/repo https://example.test/repository
+https://example.test/repo https://example.test/Repo
+https://example.test/dir/%2e/other/%2e%2E/%7Euser/a%2fb https://example.test/skip/../dir/~user/a%2Fb/child
+https://example.test/dir/~user/a%2Fb https://example.test/dir/~user/a/b/child
+https://example.test/? https://example.test/a/./b/.././../c/././.././.?
+https://example.test/a? https://example.test/a/.?
+https://example.test/a? https://example.test/a/./?
+https://example.test/a/?/././.. https://example.test/a/./?/././..
+https://example.test// https://example.test/repo
+https://example.test// https://example.test//repo
+https://example.test/~A%5E%3A https://example.test/%7e%41^%3a
+https://example.test/caf%C3%A9 https://example.test/café
+
+# Query and fragment bytes participate in the prefix comparison, even slashes in a fragment.
+https://example.test/repo https://example.test/repo?query#frag
+https://example.test/repo https://example.test/repo#frag
+https://example.test/repo https://example.test/repo/sub?query#frag
+https://example.test/repo?query https://example.test/repo?other
+https://example.test/repo?query https://example.test/repo?query#frag
+https://example.test/repo?query#frag https://example.test/repo?query#frag
+https://example.test/repo?query#frag https://example.test/repo?query#other
+https://example.test/repo#frag https://example.test/repo#frag/sub
+https://example.test/repo%3fquery https://example.test/repo?query
+https://example.test/repo%23frag https://example.test/repo#frag
+
+# Git ignores scoped patterns that fail URL normalization.
+https://ex%61mple.test/repo https://example.test/repo fallback
+https://ex+ample.test/repo https://example.test/repo fallback
+https://example.test:65536/repo https://example.test/repo fallback
+https://example.test:000/repo https://example.test/repo fallback
+file://:555/repo file:///repo fallback
+https://user:%fg@example.test/repo https://user@example.test/repo fallback
+https://example.test/repo?%fg https://example.test/repo fallback
+https://example.test/a/./b/.././../c/././.././.. https://example.test fallback
+EOF
+
+# Compare overlapping matches (see Git's t1300-config.sh). Each pattern's value is its
+# position in config order, so Git reports which one wins, even for identical patterns.
+# A dash represents an unscoped value.
+while read -r -a fields
+do
+  case "${fields[0]:-}" in ''|\#*) continue ;; esac
+  config=()
+  patterns=("${fields[@]:2}")
+  for i in "${!patterns[@]}"
+  do
+    pattern=${patterns[i]}
+    if [[ $pattern == - ]]; then
+      config+=(-c "urlmatchbaseline.value=$i")
+    else
+      config+=(-c "urlmatchbaseline.$pattern.value=$i")
+    fi
+  done
+  result=$(git -C temp-repo "${config[@]}" config --get-urlmatch urlmatchbaseline.value "${fields[1]}")
+  printf '%s\t%s\t%s' "${fields[0]}" "${fields[1]}" "$result"
+  printf '\t%s' "${patterns[@]}"
+  printf '\n'
+done >git-baseline.urlmatch-specificity <<'EOF'
+host-before-path-and-user https://user@sub.example.com/deep/dir https://sub.example.com https://user@*.example.com/deep/dir -
+longer-wildcard-host https://sub.example.com/deep https://*.example.com https://*.example.*/deep
+path-before-user https://user@example.com/deep/dir https://example.com/deep https://user@example.com/
+user-breaks-tie https://user@example.com/deep https://user@example.com/deep https://example.com/deep/
+empty-user-breaks-tie https://@example.com/deep https://@example.com/deep https://example.com/deep/
+implicit-slash-tie https://example.com/deep/dir https://example.com/deep/ https://example.com/deep
+normalized-tie https://user@example.com/deep HTTPS://user:one@EXAMPLE.com:0443/%64eep/ https://user:two@example.com/deep
+wildcard-and-one-byte-label-tie https://x.example.com https://x.example.com https://*.example.com
+trailing-dot-counts https://example.com https://example.com. https://example.com
+suffix-length https://example.com/repo#frag/sub/leaf https://example.com/repo#frag/sub https://example.com/repo#frag
+scoped-hostless-root-beats-unscoped file:///repo file:// -
+last-unscoped-wins-without-match https://example.com/repo - https://example.com/other - https://*.example.com/repo
+EOF
 
 rm -rf temp-repo

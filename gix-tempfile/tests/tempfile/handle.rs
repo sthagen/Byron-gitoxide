@@ -11,7 +11,7 @@ mod mark_path {
             &target,
             ContainingDirectory::CreateAllRaceProof {
                 retries: Default::default(),
-                shared_repository_permissions: 0,
+                shared_repository_permissions: gix_fs::SharedPermissions::Umask,
             },
             AutoRemove::TempfileAndEmptyParentDirectoriesUntil {
                 boundary_directory: dir.path().into(),
@@ -47,7 +47,7 @@ mod mark_path {
             &filename,
             ContainingDirectory::CreateAllRaceProof {
                 retries: Default::default(),
-                shared_repository_permissions: 0,
+                shared_repository_permissions: gix_fs::SharedPermissions::Umask,
             },
             AutoRemove::TempfileAndEmptyParentDirectoriesUntil {
                 boundary_directory: dir.path().into(),
@@ -79,7 +79,7 @@ mod at_path {
             &target,
             ContainingDirectory::CreateAllRaceProof {
                 retries: Default::default(),
-                shared_repository_permissions: 0,
+                shared_repository_permissions: gix_fs::SharedPermissions::Umask,
             },
             AutoRemove::TempfileAndEmptyParentDirectoriesUntil {
                 boundary_directory: dir.path().into(),
@@ -115,7 +115,7 @@ mod at_path {
             &target,
             ContainingDirectory::CreateAllRaceProof {
                 retries: Default::default(),
-                shared_repository_permissions: 0,
+                shared_repository_permissions: gix_fs::SharedPermissions::Umask,
             },
             AutoRemove::TempfileAndEmptyParentDirectoriesUntil {
                 boundary_directory: dir.path().into(),
@@ -169,11 +169,8 @@ mod at_path {
 
         drop(handle.persist(&destination)?);
         assert_eq!(std::fs::read(&destination)?, b"new", "the destination was replaced");
-        let mut permissions = std::fs::metadata(&destination)?.permissions();
-        let is_readonly = permissions.readonly();
-        #[expect(clippy::permissions_set_readonly_false, reason = "this test only runs on Windows")]
-        permissions.set_readonly(false);
-        std::fs::set_permissions(&destination, permissions)?;
+        let is_readonly = std::fs::metadata(&destination)?.permissions().readonly();
+        gix_fs::clear_readonly_attribute(&destination)?;
         assert!(is_readonly, "the persisted tempfile retained its read-only permission");
         Ok(())
     }
@@ -187,7 +184,7 @@ mod at_path {
             &filename,
             ContainingDirectory::CreateAllRaceProof {
                 retries: Default::default(),
-                shared_repository_permissions: 0,
+                shared_repository_permissions: gix_fs::SharedPermissions::Umask,
             },
             AutoRemove::TempfileAndEmptyParentDirectoriesUntil {
                 boundary_directory: dir.path().into(),
@@ -204,6 +201,38 @@ mod at_path {
             "previously created and now empty directories are deleted, too"
         );
         assert!(dir.path().is_dir(), "it won't touch the containing directory");
+        Ok(())
+    }
+
+    #[test]
+    fn it_supports_custom_directory_creation_retries_and_cleanup() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let first_dir = dir.path().join("custom");
+        let filename = first_dir.join("nested").join("file.tmp");
+        let handle = gix_tempfile::writable_at(
+            &filename,
+            ContainingDirectory::CreateAllRaceProof {
+                retries: gix_fs::dir::create::Retries {
+                    to_create_entire_directory: 2,
+                    on_create_directory_failure: 4,
+                    on_interrupt: 3,
+                },
+                shared_repository_permissions: gix_fs::SharedPermissions::Umask,
+            },
+            AutoRemove::TempfileAndEmptyParentDirectoriesUntil {
+                boundary_directory: dir.path().into(),
+            },
+        )?;
+        assert!(
+            filename.is_file(),
+            "custom retries allow creation in missing parent directories"
+        );
+        drop(handle);
+        assert!(
+            !first_dir.exists(),
+            "cleanup removes the tempfile and all newly created empty parents"
+        );
+        assert!(dir.path().is_dir(), "cleanup preserves the boundary directory");
         Ok(())
     }
 
@@ -282,7 +311,7 @@ mod new {
                 &containing_dir,
                 ContainingDirectory::CreateAllRaceProof {
                     retries: Default::default(),
-                    shared_repository_permissions: 0,
+                    shared_repository_permissions: gix_fs::SharedPermissions::Umask,
                 },
                 AutoRemove::TempfileAndEmptyParentDirectoriesUntil {
                     boundary_directory: dir.path().into(),

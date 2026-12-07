@@ -11,25 +11,26 @@ impl Worktree<'_> {
     /// Missing directories and links are recreated, including relative registrations.
     /// Relative repository paths use the current directory captured when the repository was opened.
     /// Main worktrees are rejected. Callers must prevent concurrent changes to the destination.
+    /// The destination's sparse-checkout configuration and patterns are applied to a full index before checkout.
+    ///
+    /// Before checking out files, this may create and remove a temporary symlink in the worktree to probe
+    /// symlink support; see [`crate::Repository::filesystem_options()`] for when this happens.
     ///
     /// `progress` reports files checked out and bytes written through the `checkout` and `writing`
-    /// child progress items, respectively. Set `should_interrupt` to `true` to request cancellation;
+    /// child progress items, respectively. Have `should_interrupt` return `true` to request cancellation;
     /// it is checked before destination validation, or before and during checkout.
     pub fn checkout<P>(
         &self,
         progress: P,
-        should_interrupt: &std::sync::atomic::AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<gix_worktree_state::checkout::Outcome>
     where
         P: gix_utils::progress::NestedProgress,
         P::SubProgress: gix_utils::progress::NestedProgress + 'static,
     {
         use gix_error::{ErrorExt, ResultExt, bail, ensure, message};
-        use std::{fs, sync::atomic::Ordering};
-        ensure!(
-            !should_interrupt.load(Ordering::Relaxed),
-            crate::worktree::add::Error::Interrupted
-        );
+        use std::fs;
+        ensure!(!should_interrupt(), crate::worktree::add::Error::Interrupted);
         let repo = self.parent;
         ensure!(
             !self.is_main(),
@@ -87,14 +88,7 @@ impl Worktree<'_> {
             // Relative forward links work independently of the registration's original link style.
             let git_dir = gix_path::realpath(&git_dir).or_error()?;
             let work_dir = gix_path::realpath(&work_dir).or_error()?;
-            let relative = match work_dir
-                .ancestors()
-                .last()
-                .and_then(|root| Some((git_dir.strip_prefix(root).ok()?, work_dir.strip_prefix(root).ok()?)))
-            {
-                Some((target, base)) => gix_path::relativize_with_prefix(target, base).into_owned(),
-                None => git_dir,
-            };
+            let relative = gix_path::relativize_with_prefix(&git_dir, &work_dir);
             file.write_all(b"gitdir: ").or_error()?;
             file.write_all(gix_path::os_str_into_bstr(relative.as_os_str()).or_error()?)
                 .or_error()?;

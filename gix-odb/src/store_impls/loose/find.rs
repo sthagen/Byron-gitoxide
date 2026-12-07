@@ -1,16 +1,16 @@
 use gix_error::Result;
 use std::{cmp::Ordering, collections::HashSet};
 
-use gix_error::{Message, ResultExt, bail, corruption, message};
+use gix_error::{Message, OptionExt, ResultExt, bail, corruption, message};
 
-use crate::store_impls::loose::{HEADER_MAX_SIZE, Store, hash_path};
+use crate::store_impls::loose::{HEADER_MAX_SIZE, Store};
 
 /// Object lookup
 impl Store {
     /// Returns true if the given id is contained in our repository.
     pub fn contains(&self, id: &gix_hash::oid) -> bool {
         debug_assert_eq!(self.object_hash, id.kind());
-        hash_path(id, self.path.clone()).is_file()
+        self.object_path(id).is_file()
     }
 
     /// Given a `prefix`, find an object that matches it uniquely within this loose object
@@ -28,13 +28,16 @@ impl Store {
         prefix: gix_hash::Prefix,
         mut candidates: Option<&mut HashSet<gix_hash::ObjectId>>,
     ) -> std::result::Result<Option<crate::store::prefix::lookup::Outcome>, crate::loose::iter::Error> {
+        if prefix.hex_len() > self.object_hash.len_in_hex() {
+            return Ok(None);
+        }
         let single_directory_iter = crate::loose::Iter {
             inner: gix_fs::walkdir_new(&self.path.join(prefix.as_oid().to_hex_with_len(2).to_string()), false)
                 .min_depth(1)
                 .max_depth(1)
                 .follow_links(false)
                 .into_iter(),
-            hash_hex_len: prefix.as_oid().kind().len_in_hex(),
+            hash_hex_len: self.object_hash.len_in_hex(),
         };
         let mut candidate = None;
         for oid in single_directory_iter {
@@ -73,7 +76,8 @@ impl Store {
     }
 
     /// Return the object identified by the given [`ObjectId`][gix_hash::ObjectId] if present in this database,
-    /// writing its raw data into the given `out` buffer.
+    /// writing its raw data into the given `out` buffer after checking the decode workspace limit.
+    /// The zlib stream must produce exactly the declared body size and consume the entire loose object file.
     ///
     /// Returns `Err` if there was an error locating or reading the object. Returns `Ok<None>` if
     /// there was no such object.
@@ -88,7 +92,7 @@ impl Store {
     /// Returns `None` if `id` does not exist in the database.
     /// Failures include [metadata](gix_error::Error::metadata()) `path` (native path), the loose object file.
     pub fn try_header(&self, id: &gix_hash::oid) -> Result<Option<(u64, gix_object::Kind)>> {
-        let path = hash_path(id, self.path.clone());
+        let path = self.object_path(id);
         let context = || Message::new("Could not read loose object header").with("path", path.as_path());
         let map = match self.map_loose_object(&path).or_raise(context)? {
             Some(map) => map,
@@ -96,7 +100,7 @@ impl Store {
         };
         let mut header = [0_u8; HEADER_MAX_SIZE];
         let mut inflate = gix_zlib::Inflate::default();
-        let (status, _consumed_in, consumed_out) = inflate.once(&map, &mut header).or_raise(context)?;
+        let (status, _consumed_in, consumed_out) = inflate.prefix(&map, &mut header).or_raise(context)?;
 
         if status == gix_zlib::Status::BufError {
             bail!(
@@ -110,10 +114,9 @@ impl Store {
         Ok(Some((size, kind)))
     }
 
-    /// Decode failures retain [metadata](gix_error::Error::metadata()) `actual` and `expected` (unsigned inflated byte counts).
-    /// Allocation diagnostics include requested sizes and configured limits in their messages, not metadata.
+    /// Size mismatches retain [metadata](gix_error::Error::metadata()) `actual` and `expected` (unsigned inflated byte counts).
     fn find_inner<'a>(&self, id: &gix_hash::oid, out: &'a mut Vec<u8>) -> Result<Option<gix_object::Data<'a>>> {
-        let path = hash_path(id, self.path.clone());
+        let path = self.object_path(id);
         let map = match self.map_loose_object(&path)? {
             Some(map) => map,
             None => return Ok(None),
@@ -121,71 +124,47 @@ impl Store {
         let mut header = [0_u8; HEADER_MAX_SIZE];
 
         let mut inflate = gix_zlib::Inflate::default();
-        let (status, consumed_in, consumed_out) = inflate.once(&map, &mut header)?;
+        let (status, consumed_in, consumed_out) = inflate.prefix(&map, &mut header)?;
         if status == gix_zlib::Status::BufError {
             bail!(corruption("The zlib status indicated an error, status was 'BufError'"));
         }
 
         let (kind, size, header_size) = gix_object::decode::loose_header(&header[..consumed_out])?;
-        self.ensure_in_alloc_limit(size)?;
-        let size_usize = usize::try_from(size).or_raise(|| {
-            message!(
-                "Cannot store loose object of {size} bytes in memory: the object size cannot be represented in memory"
-            )
-            .allocation_failure()
-        })?;
-        let decompressed_body_prefix_len = consumed_out
-            .checked_sub(header_size)
-            .ok_or_else(|| size_mismatch(consumed_out as u64, header_size as u64))?;
-
-        if decompressed_body_prefix_len > size_usize
-            || (status == gix_zlib::Status::StreamEnd && decompressed_body_prefix_len != size_usize)
-        {
-            return Err(size_mismatch(decompressed_body_prefix_len as u64, size));
+        let body_prefix = &header[header_size..consumed_out];
+        let prefix_size = body_prefix.len() as u64;
+        if prefix_size > size || (status == gix_zlib::Status::StreamEnd && prefix_size != size) {
+            return Err(size_mismatch(prefix_size, size));
         }
 
-        // If the first inflate already reached the end of the stream, the fixed-size `header` buffer
-        // contains the complete decompressed object, so we can skip a second streaming inflate pass.
+        gix_pack::data::DecodeLimits {
+            max_decode_workspace_bytes: self.max_decode_workspace_bytes,
+            ..Default::default()
+        }
+        .check_workspace_size(size)?;
+        let allocation_error = || message!("Cannot store loose object of {size} bytes in memory").allocation_failure();
+        let mut input = &map[consumed_in..];
         out.clear();
-        out.try_reserve(size_usize)
-            .or_raise(|| message!("Cannot store loose object of {size} bytes in memory"))?;
         if status == gix_zlib::Status::StreamEnd {
-            out.extend_from_slice(&header[header_size..consumed_out]);
+            out.try_reserve(body_prefix.len()).or_raise(allocation_error)?;
+            out.extend_from_slice(body_prefix);
         } else {
-            out.resize(size_usize, 0);
-            out[..decompressed_body_prefix_len].copy_from_slice(&header[header_size..consumed_out]);
-
-            let mut input = &map[consumed_in..];
-            let num_decompressed_bytes = gix_zlib::stream::inflate::read(
-                &mut input,
-                &mut inflate.state,
-                &mut out[decompressed_body_prefix_len..],
-            )
-            .or_error()?;
-
-            if num_decompressed_bytes as u64 + decompressed_body_prefix_len as u64 != size {
-                return Err(size_mismatch(
-                    num_decompressed_bytes as u64 + decompressed_body_prefix_len as u64,
-                    size,
-                ));
+            let body_len = usize::try_from(size).or_raise(allocation_error)?;
+            // The sirocco backend needs the header in its output buffer to resume inflation.
+            let buffer_len = body_len.checked_add(header_size).ok_or_raise(allocation_error)?;
+            out.try_reserve(buffer_len).or_raise(allocation_error)?;
+            let actual = inflate.rest(&mut input, &header[..consumed_out], header_size, out, body_len)?;
+            if actual != body_len {
+                return Err(size_mismatch(actual as u64, size));
             }
+        }
+        if !input.is_empty() {
+            bail!(corruption("Garbage at end of loose object"));
         }
         Ok(Some(gix_object::Data {
             kind,
             object_hash: id.kind(),
             data: out,
         }))
-    }
-
-    /// Allocation-limit diagnostics include the requested size and configured limit in their messages.
-    fn ensure_in_alloc_limit(&self, size: u64) -> Result {
-        if let Some(limit) = self.alloc_limit_bytes.filter(|limit| size > *limit as u64) {
-            bail!(
-                "Cannot store loose object of {size} bytes in memory: the object exceeds the configured allocation limit of {limit} bytes"
-                    .allocation_limit()
-            );
-        }
-        Ok(())
     }
 
     fn map_loose_object(&self, path: &std::path::Path) -> Result<Option<memmap2::Mmap>> {

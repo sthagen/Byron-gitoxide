@@ -21,6 +21,54 @@ git init http-config
   git config http.version HTTP/1.1
 )
 
+git init http-url-match
+(cd http-url-match
+  # Git ranks each key separately. A longer host beats a longer path, a longer
+  # path beats a username, and the last occurrence wins at equal specificity.
+  # Headers retain entries already accepted, but a later, worse match cannot reset them.
+  cat <<'EOF' >> .git/config
+[http]
+    userAgent = default
+    extraHeader = "X-Default: cleared"
+    sslVerify = false
+    followRedirects = false
+[http "https://sub.example.test/Area"]
+    extraHeader =
+    extraHeader = "X-Short: retained"
+[http "https://sub.example.test/Area/a%2Fb"]
+    userAgent = earlier-tie
+    proxy = http://path-proxy
+    extraHeader = "X-Path: first"
+    followRedirects
+[http "https://SUB.example.test/Area/a%2fb/"]
+    USERAGENT = later-tie
+    extraHeader = "X-Path: second"
+[http "https://user@*.example.test/Area/a%2Fb/child"]
+    userAgent = wildcard
+    extraHeader =
+[http "https://user@sub.example.test/Area"]
+    userAgent = username-shorter-path
+    lowSpeedLimit = 20
+[http "https://sub.example.test/Area"]
+    lowSpeedLimit = 30
+[http "https://sub.example.test/Area/a/b"]
+    userAgent = different-path
+[http "sub.example.test"]
+    userAgent = not-a-url
+[http]
+    userAgent = later-default
+    extraHeader =
+EOF
+  url='https://user@sub.example.test:443/Area/a%2fb/child'
+  {
+    git config --get-urlmatch http.userAgent "$url"
+    git config --get-urlmatch http.proxy "$url"
+    git config --int --get-urlmatch http.lowSpeedLimit "$url"
+    git config --bool --get-urlmatch http.followRedirects "$url"
+    git config --bool --get-urlmatch http.sslVerify "$url"
+  } > matched-http.git
+)
+
 git clone --shared http-config http-remote-override
 (cd http-remote-override
 
@@ -214,6 +262,73 @@ git init relative-worktrees-invalid-with-repository-format-v1
 	relativeWorktrees = invalid
 EOF
 )
+
+# compatObjectFormat makes Git record each object's ID in a second object format,
+# which gix doesn't do. It is v1-only, and format 0 requires SHA-1.
+for version in 0 1; do
+  git init --object-format=sha1 "compat-object-format-with-repository-format-v$version"
+  (cd "compat-object-format-with-repository-format-v$version"
+    cat <<EOF >>.git/config
+[core]
+	repositoryFormatVersion = $version
+[extensions]
+	compatObjectFormat = sha256
+EOF
+  )
+done
+
+# Git falls back to ordinary SHA-1 and ignores the extension when the format version is absent.
+git init --object-format=sha1 compat-object-format-without-repository-format-version
+(cd compat-object-format-without-repository-format-version
+  git config --unset core.repositoryFormatVersion
+  git config extensions.compatObjectFormat sha256
+)
+
+# Exercise the same extension negotiation as Git's t1302-repo-version.sh.
+init_extension_repo() (
+  git init --object-format=sha1 "$1"
+  cd "$1"
+  if test "$2" = unversioned; then
+    git config --unset core.repositoryFormatVersion
+  else
+    git config core.repositoryFormatVersion "$2"
+  fi
+  cat >>.git/config
+  status=0
+  git rev-parse --show-object-format >git-object-format.stdout 2>git-object-format.stderr || status=$?
+  printf '%s\n' "$status" >git-object-format.status
+)
+
+for version in unversioned 0 1; do
+  init_extension_repo "unknown-extension-$version" "$version" <<'EOF'
+[ExTenSions]
+	futureExtension
+EOF
+done
+
+for version in 0 1; do
+  init_extension_repo "noop-v1-extension-$version" "$version" <<'EOF'
+[extensions]
+	NoOp
+	NoOp-v1
+EOF
+done
+
+init_extension_repo extension-subsection 1 <<'EOF'
+[extensions "scope"]
+	noop = true
+EOF
+
+init_extension_repo unversioned-format-extensions unversioned <<'EOF'
+[extensions]
+	objectFormat = sha256
+	relativeWorktrees = true
+EOF
+
+init_extension_repo alternate-object-storage 1 <<'EOF'
+[extensions]
+	objectStorage = files://alternate-objects
+EOF
 
 git init ssl-verify-disabled
 (cd ssl-verify-disabled

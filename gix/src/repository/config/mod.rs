@@ -24,6 +24,21 @@ impl crate::Repository {
         config::Snapshot { repo: self }
     }
 
+    /// Interpolate a Git configuration path supplied as a string, byte string, or [`config::Path`].
+    ///
+    /// Expand `~` and `~/` using the home directory permitted by this repository's environment
+    /// permissions, `~user` using the platform's user lookup, and `%(prefix)/` using
+    /// [`install_dir()`](Self::install_dir). Return an error for empty paths or unavailable expansion
+    /// inputs, or if the resulting path cannot be represented natively.
+    ///
+    /// Relative paths remain relative; no canonicalization or filesystem existence checks are
+    /// performed. A `:(optional)` prefix is stripped, but does not suppress errors or missing paths.
+    /// To read a trusted configuration value and honor optional paths, use
+    /// [`config_snapshot()`](Self::config_snapshot) and [`trusted_path()`](config::Snapshot::trusted_path).
+    pub fn interpolate_path(&self, path: impl Into<config::Path>) -> Result<std::path::PathBuf> {
+        config::cache::util::interpolate_path(path.into(), self.options.permissions.env)
+    }
+
     /// Return the path at which a configuration file is expected, selected by its source.
     ///
     /// [`Local`](config::Source::Local) selects `config` in the [`common_dir()`](Self::common_dir), and
@@ -154,12 +169,14 @@ impl crate::Repository {
     ///
     /// The returned plumbing options may be adjusted before use, for example to disable GPG pinentry by adding
     /// `--pinentry-mode=error` to `program_arguments`.
+    /// `gpg.format`, `user.signingKey`, signing programs, and the fallback committer identity are read only from sections
+    /// accepted by the configuration filter.
     #[cfg(feature = "command")]
     pub fn commit_signing_options(&self) -> Result<gix_object::signature::sign::Options> {
         crate::commit::sign::signing_options(self)
     }
 
-    /// Resolve all Git configuration needed to sign a commit if `commit.gpgSign` enables signing.
+    /// Resolve all Git configuration needed to sign a commit if trusted `commit.gpgSign` enables signing.
     ///
     /// If signing is disabled, signer-specific configuration isn't resolved or validated.
     #[cfg(feature = "command")]
@@ -174,6 +191,10 @@ impl crate::Repository {
     /// of the [`Repository`](crate::Repository). Use [`reload()`](Self::reload()) to discard them and
     /// refresh the snapshot from disk.
     ///
+    /// The decode workspace and pack entry size limits are fixed when the object database is opened.
+    /// To change them, update the on-disk configuration and call [`reload()`](Self::reload()), or use
+    /// [`reload_with()`](Self::reload_with()) with [`Options::config_overrides()`](crate::open::Options::config_overrides()).
+    ///
     /// Values used to locate repository files are fixed when the repository is opened and aren't reapplied by
     /// committing changes here. This includes `core.worktree` and `gitoxide.core.indexFile`; `GIT_DIR` likewise
     /// cannot retarget an existing repository. Reload after changing persisted configuration or open another
@@ -186,11 +207,16 @@ impl crate::Repository {
         }
     }
 
-    /// Return filesystem options as retrieved from the repository configuration.
+    /// Return filesystem options from the repository configuration, with defaults for unset values.
     ///
-    /// Note that these values have not been [probed](gix_fs::Capabilities::probe()).
+    /// If the repository has a worktree but no usable `core.symlinks` value, this method probes symlink support
+    /// when the Git directory isn't fully trusted or a custom configuration section filter is in use.
+    /// The probe attempts to create and remove a temporary symlink at the worktree root.
+    ///
+    /// If the probe is skipped or cannot inspect or remove the symlink, use the platform default for symlink
+    /// support. If it cannot create the symlink, report that symlinks are not supported.
     pub fn filesystem_options(&self) -> Result<gix_fs::Capabilities> {
-        self.config.fs_capabilities()
+        self.config.fs_capabilities(Some(self))
     }
 
     /// Return filesystem options on how to perform stat-checks, typically in relation to the index.
@@ -253,14 +279,19 @@ impl crate::Repository {
     }
 
     /// Return the context to be passed to any spawned program that is supposed to interact with the repository, like
-    /// hooks or filters.
+    /// hooks or filters. Repository paths are made absolute using the captured
+    /// [current directory][Self::current_dir], so they remain valid if the process changes its working directory.
     #[cfg(feature = "command")]
     pub fn command_context(&self) -> Result<gix_command::Context> {
         use crate::config::{cache::util::ApplyLeniency, tree::gitoxide};
 
         let pathspec_boolean = |key: &'static config::tree::keys::Boolean| {
-            key.enrich_error(self.config.resolved.boolean(key))
-                .with_leniency(self.config.lenient_config)
+            key.enrich_error(
+                self.config
+                    .resolved
+                    .boolean_filter(key, &mut self.filter_config_section()),
+            )
+            .with_leniency(self.config.lenient_config)
         };
 
         Ok(gix_command::Context {
@@ -271,8 +302,8 @@ impl crate::Repository {
                     .unwrap_or(true)
                     .into()
             },
-            git_dir: self.git_dir().to_owned().into(),
-            worktree_dir: self.workdir().map(ToOwned::to_owned),
+            git_dir: self.current_dir().join(self.git_dir()).into(),
+            worktree_dir: self.workdir().map(|path| self.current_dir().join(path)),
             no_replace_objects: config::shared::is_replace_refs_enabled(
                 &self.config.resolved,
                 self.config.lenient_config,
@@ -307,6 +338,26 @@ mod remote;
 mod transport;
 
 impl crate::Repository {
+    /// Replace the configuration section filter and return the updated repository handle.
+    ///
+    /// Configuration caches are refreshed without reopening the repository, loading additional config files or
+    /// includes, or changing the repository's trust level.
+    ///
+    /// The filter replaces, rather than augments, the existing one.
+    ///
+    /// # Security
+    ///
+    /// Before admitting sections that the default filter would reject, see the security warning in
+    /// [`Options::with_enforced_trust()`](crate::open::Options::with_enforced_trust()).
+    #[doc(alias = "trust override")]
+    pub fn with_config_section_filter(mut self, filter: fn(&gix_config::file::Metadata) -> bool) -> Result<Self> {
+        self.options.filter_config_section = Some(filter);
+        self.config.filter_config_section = filter;
+        let config = self.config.resolved.clone();
+        self.reread_values_and_clear_caches_replacing_config(config)?;
+        Ok(self)
+    }
+
     pub(crate) fn filter_config_section(&self) -> fn(&gix_config::file::Metadata) -> bool {
         self.options
             .filter_config_section

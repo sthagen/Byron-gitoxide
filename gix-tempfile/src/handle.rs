@@ -58,13 +58,18 @@ impl Handle<()> {
         directory: ContainingDirectory,
         cleanup: AutoRemove,
         mode: Mode,
+        permissions: Option<std::fs::Permissions>,
     ) -> io::Result<usize> {
         let containing_directory = directory.resolve(containing_directory)?;
+        let mut builder = tempfile::Builder::new();
+        if let Some(permissions) = permissions {
+            builder.permissions(permissions);
+        }
         let id = NEXT_MAP_INDEX.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         expect_none(REGISTRY.insert(
             id,
             Some(ForksafeTempfile::new(
-                NamedTempFile::new_in(containing_directory)?,
+                builder.tempfile_in(containing_directory)?,
                 cleanup,
                 mode,
             )),
@@ -82,7 +87,7 @@ impl Handle<Closed> {
     ///
     /// ### Warning of potential leaks
     ///
-    /// Without [signal handlers](crate::signal) installed, tempfiles will remain once a termination
+    /// Without signal handlers installed through the `signals` feature, tempfiles will remain once a termination
     /// signal is encountered as destructors won't run. See [the top-level documentation](crate) for more.
     pub fn at(path: impl AsRef<Path>, directory: ContainingDirectory, cleanup: AutoRemove) -> io::Result<Self> {
         Ok(Handle {
@@ -123,7 +128,7 @@ impl Handle<Writable> {
     ///
     /// ### Warning of potential leaks
     ///
-    /// Without [signal handlers](crate::signal) installed, tempfiles will remain once a termination
+    /// Without signal handlers installed through the `signals` feature, tempfiles will remain once a termination
     /// signal is encountered as destructors won't run. See [the top-level documentation](crate) for more.
     pub fn at(path: impl AsRef<Path>, directory: ContainingDirectory, cleanup: AutoRemove) -> io::Result<Self> {
         Ok(Handle {
@@ -151,7 +156,7 @@ impl Handle<Writable> {
     ///
     /// ### Warning of potential leaks
     ///
-    /// Without [signal handlers](crate::signal) installed, tempfiles will remain once a termination
+    /// Without signal handlers installed through the `signals` feature, tempfiles will remain once a termination
     /// signal is encountered as destructors won't run. See [the top-level documentation](crate) for more.
     pub fn new(
         containing_directory: impl AsRef<Path>,
@@ -159,7 +164,34 @@ impl Handle<Writable> {
         cleanup: AutoRemove,
     ) -> io::Result<Self> {
         Ok(Handle {
-            id: Handle::<()>::new_writable_inner(containing_directory.as_ref(), directory, cleanup, Mode::Writable)?,
+            id: Handle::<()>::new_writable_inner(
+                containing_directory.as_ref(),
+                directory,
+                cleanup,
+                Mode::Writable,
+                None,
+            )?,
+            _marker: Default::default(),
+        })
+    }
+
+    /// Like [`new`](Self::new()), but request `permissions` when creating the file.
+    ///
+    /// The operating system applies the process umask to the requested permissions.
+    pub fn new_with_permissions(
+        containing_directory: impl AsRef<Path>,
+        directory: ContainingDirectory,
+        cleanup: AutoRemove,
+        permissions: std::fs::Permissions,
+    ) -> io::Result<Self> {
+        Ok(Handle {
+            id: Handle::<()>::new_writable_inner(
+                containing_directory.as_ref(),
+                directory,
+                cleanup,
+                Mode::Writable,
+                Some(permissions),
+            )?,
             _marker: Default::default(),
         })
     }
@@ -265,6 +297,7 @@ pub mod persist {
 
         /// The error returned by various [`persist(…)`][Handle<crate::handle::Writable>::persist()] methods
         #[derive(Debug)]
+        #[non_exhaustive]
         pub struct Error<T: Debug> {
             /// The io error that prevented the attempt to succeed
             pub error: std::io::Error,
@@ -346,7 +379,7 @@ impl ContainingDirectory {
             ContainingDirectory::CreateAllRaceProof {
                 retries,
                 shared_repository_permissions,
-            } => crate::create_dir::all(dir, retries, shared_repository_permissions),
+            } => gix_fs::dir::create::all(dir, retries, shared_repository_permissions),
         }
     }
 }

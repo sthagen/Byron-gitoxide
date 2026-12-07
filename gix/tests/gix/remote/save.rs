@@ -4,6 +4,63 @@ mod save_to {
     use gix_testtools::TestResult;
 
     #[test]
+    fn legacy_sections_are_cleared_before_saving() -> TestResult {
+        let path = gix_testtools::scripted_fixture_read_only("make_legacy_subsection_repo.sh")?;
+        let repo = gix::open_opts(path, gix::open::Options::isolated())?;
+        let remote = repo.find_remote("origin")?;
+        let mut config = repo.config_snapshot().plumbing().clone();
+        config.section_mut_by_key("remote.origin")?.push("prune", "true")?;
+        config
+            .new_section("remote", "Origin")?
+            .push("url", "https://example.com/modern.git")?;
+
+        remote.save_to(&mut config)?;
+        assert_eq!(
+            config.strings("remote.origin.url").expect("saved URL"),
+            ["https://example.com/legacy.git"],
+            "saving a legacy remote replaces its URL instead of appending a duplicate"
+        );
+        assert_eq!(
+            config.string("remote.Origin.url").expect("modern remote URL"),
+            "https://example.com/modern.git",
+            "the distinct quoted name is left intact"
+        );
+        let generated_core = config.section_by_key("core")?.to_bstring().to_string();
+        let generated_extensions = config
+            .sections_by_name("extensions")
+            .into_iter()
+            .flatten()
+            .map(|section| section.to_bstring().to_string())
+            .collect::<String>();
+        insta::assert_snapshot!(gix_testtools::redact_display_snapshot(&config, &[(&generated_core, ""), (&generated_extensions, "")]), "remote sections retain their spelling and order", @r#"
+        [remote.Origin]
+            prune = true
+            url = https://example.com/legacy.git
+        [branch.Main]
+            remote = origin
+        [remote "Origin"]
+        	url = https://example.com/modern.git
+        "#);
+        assert!(
+            config.to_string().contains("[remote.Origin]"),
+            "retained sections keep their original header spelling"
+        );
+        let origin_config = crate::remote::save::remote_config(&config, "origin");
+        assert!(
+            origin_config.to_string().contains("[remote.Origin]"),
+            "remote config selection includes canonical legacy names"
+        );
+        assert!(
+            !origin_config.to_string().contains("modern.git"),
+            "remote config selection excludes distinct quoted names"
+        );
+        let saved = config.to_bstring();
+        remote.save_to(&mut config)?;
+        assert_eq!(config.to_bstring(), saved, "saving again is idempotent");
+        Ok(())
+    }
+
+    #[test]
     fn named_remotes_save_as_is() -> TestResult {
         let repo = remote::repo("clone");
         let remote = repo.find_remote("origin")?;
@@ -60,6 +117,74 @@ mod save_as_to {
             message: "The remote pointing to https://example.com/path is anonymous and can't be saved.",
         }
         "#);
+        Ok(())
+    }
+
+    #[test]
+    fn saved_names_are_exact_symbolic_names() -> TestResult {
+        use gix::{
+            bstr::ByteSlice,
+            remote::{ConfiguredName, Name},
+        };
+
+        let repo = basic_repo()?;
+        let mut remote = repo.remote_at("https://example.com/path")?;
+        let mut config = gix::config::File::default();
+        for name in [b"team/origin".as_bstr(), b"team/\xff".as_bstr(), b"\xff".as_bstr()] {
+            remote.save_as_to(name, &mut config)?;
+            assert_eq!(
+                remote.name().map(Name::as_bstr),
+                Some(name),
+                "saved symbolic names retain their bytes, even when not valid UTF-8"
+            );
+            assert_eq!(remote.configured_name().map(ConfiguredName::as_config_key), Some(name));
+            assert_eq!(
+                config
+                    .string_filter_by("remote", name, "url", |_| true)
+                    .as_ref()
+                    .map(|url| url.as_bstr()),
+                Some(b"https://example.com/path".as_bstr()),
+                "the original subsection bytes are used for the saved URL"
+            );
+        }
+
+        let before = config.to_bstring();
+        for invalid in [".", "team//origin", "https://Legacy.example/repo"] {
+            let err = remote
+                .save_as_to(invalid, &mut config)
+                .expect_err("only valid symbolic names can be saved");
+            assert!(err.is_validation(), "{invalid:?}: {err}");
+            assert_eq!(config.to_bstring(), before, "{invalid:?} must not change the config");
+            assert_eq!(
+                remote.name().map(Name::as_bstr),
+                Some(b"\xff".as_bstr()),
+                "a rejected name leaves the old name in place"
+            );
+            assert_eq!(
+                remote.configured_name().map(ConfiguredName::as_config_key),
+                Some(b"\xff".as_bstr())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn renaming_preserves_a_destination_inferred_from_the_old_subsection() -> TestResult {
+        let repo = remote::repo("missing-urls");
+        let old_name = "https://fallback.example/repo";
+        let mut remote = repo.find_remote(old_name)?;
+        let mut config = gix::config::File::default();
+        remote.save_to(&mut config)?;
+        assert!(
+            config.string_by("remote", old_name, "url").is_none(),
+            "saving under the original name keeps the URL implicit"
+        );
+        remote.save_as_to("origin", &mut config)?;
+        assert_eq!(
+            config.string("remote.origin.url").expect("explicit URL after renaming"),
+            old_name,
+            "the new name does not imply the old destination, so saving must make it explicit"
+        );
         Ok(())
     }
 

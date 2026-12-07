@@ -5,6 +5,123 @@ use gix::{Repository, ThreadSafeRepository};
 use gix_sec::Permission;
 use serial_test::serial;
 
+#[test]
+fn initialization_creates_deeply_nested_destinations() -> gix_testtools::TestResult {
+    let nested = ["d"; 32].join("/");
+    for (kind, git_args, git_dir) in [
+        (gix::create::Kind::WithWorktree, "", ".git"),
+        (gix::create::Kind::Bare, "--bare ", ""),
+    ] {
+        let temp = gix_testtools::tempfile::tempdir()?;
+        gix_testtools::git(temp.path(), &format!("init {git_args}git/{nested}"))?;
+        let destination = temp.path().join("gix").join(&nested);
+        ThreadSafeRepository::init_opts(&destination, kind, Default::default(), gix::open::Options::isolated())?;
+        for root in [temp.path().join("git").join(&nested), destination] {
+            assert!(
+                root.join(git_dir).join("HEAD").is_file(),
+                "{kind:?} initialization creates metadata after making every missing parent"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn initialization_permissions_match_git() -> gix_testtools::Result {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let mode = |path: &Path| -> std::io::Result<u32> { Ok(path.metadata()?.permissions().mode() & 0o7777) };
+    for umask in [0o022, 0o077] {
+        if !gix_testtools::run_with_umask(umask)? {
+            continue;
+        }
+        for shared in ["group", "all", "0640", "0660", "0664", "false"] {
+            for bare in [false, true] {
+                let temp = gix_testtools::tempfile::tempdir()?;
+                for directory in ["template/info", "template/hooks", "git-parent", "gix-parent"] {
+                    fs::create_dir_all(temp.path().join(directory))?;
+                }
+                for name in ["info/exclude", "hooks/docs.url", "description"] {
+                    fs::write(temp.path().join("template").join(name), b"template\n")?;
+                }
+                let destination = temp.path().join("gix-parent/repo");
+                let git_destination = temp.path().join("git-parent/repo");
+                if bare {
+                    // A pre-existing empty directory becomes the Git root, so it must be shared too.
+                    fs::create_dir(&destination)?;
+                    fs::create_dir(&git_destination)?;
+                }
+                gix_testtools::git(
+                    temp.path(),
+                    &format!(
+                        "-c core.sharedRepository={shared} init {} --template=template git-parent/repo",
+                        if bare { "--bare" } else { "" }
+                    ),
+                )?;
+                let repo = ThreadSafeRepository::init_opts(
+                    &destination,
+                    if bare {
+                        gix::create::Kind::Bare
+                    } else {
+                        gix::create::Kind::WithWorktree
+                    },
+                    Default::default(),
+                    gix::open::Options::isolated().config_overrides([format!("core.sharedRepository={shared}")]),
+                )?
+                .to_thread_local();
+                let git_dir = if bare {
+                    git_destination.clone()
+                } else {
+                    git_destination.join(".git")
+                };
+                for name in [
+                    "",
+                    "objects",
+                    "objects/info",
+                    "objects/pack",
+                    "refs",
+                    "refs/heads",
+                    "refs/tags",
+                    "hooks",
+                    "info",
+                    "HEAD",
+                    "config",
+                    "description",
+                    "info/exclude",
+                    "hooks/docs.url",
+                ] {
+                    assert_eq!(
+                        mode(&repo.git_dir().join(name))?,
+                        mode(&git_dir.join(name))?,
+                        "shared={shared}, bare={bare}, umask={umask:o}: {name} follows Git's initialization policy"
+                    );
+                }
+                assert_eq!(
+                    mode(destination.parent().expect("fixture parent"))?,
+                    mode(git_destination.parent().expect("fixture parent"))?,
+                    "initialization leaves destination parents at their ordinary umask permissions"
+                );
+                if !bare {
+                    assert_eq!(
+                        mode(&destination)?,
+                        mode(&git_destination)?,
+                        "the checkout root is not shared"
+                    );
+                }
+                let reopened = gix::open_opts(repo.git_dir(), gix::open::Options::isolated())?;
+                let git_repo = gix::open_opts(git_dir, gix::open::Options::isolated())?;
+                assert_eq!(
+                    reopened.config_snapshot().string("core.sharedRepository"),
+                    git_repo.config_snapshot().string("core.sharedRepository"),
+                    "active sharing is persisted independently of the initialization overrides"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn named_subrepo_opts(
     fixture: &str,
     name: &str,
@@ -17,15 +134,7 @@ pub fn named_subrepo_opts(
 fn discover_with_environment_overrides_isolated(directory: impl AsRef<Path>) -> Result<Repository, gix_error::Error> {
     let mut options = gix::open::Options::isolated();
     options.permissions.env.git_prefix = Permission::Allow;
-    ThreadSafeRepository::discover_with_environment_overrides_opts(
-        directory,
-        Default::default(),
-        gix_sec::trust::Mapping {
-            full: options.clone(),
-            reduced: options,
-        },
-    )
-    .map(|repo| repo.to_thread_local())
+    options.discover_with_environment_overrides(directory)
 }
 
 mod config {
@@ -46,7 +155,9 @@ mod config {
         std::fs::write(
             &included,
             "[marker]
-            included = true",
+            included = true
+            [core]
+            sharedRepository = 0640",
         )?;
         std::fs::write(
             &global,
@@ -104,6 +215,20 @@ mod config {
             options,
         )?
         .to_thread_local();
+        assert_eq!(
+            repo.refs.shared_repository_permissions,
+            gix::fs::SharedPermissions::Explicit(0o640),
+            "conditional includes supply the policy used by the opened repository"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                repo.git_dir().join("HEAD").metadata()?.permissions().mode() & 0o777,
+                0o640,
+                "conditional sharing applies while creating the initial default HEAD"
+            );
+        }
         let repo = repo.config_snapshot();
 
         for key in ["marker.global", "marker.included"] {
@@ -755,7 +880,6 @@ mod with_overrides {
             .set("GIT_PROTOCOL_FROM_USER", "false")
             .set("GIT_REPLACE_REF_BASE", "refs/replace-mine")
             .set("GIT_NO_REPLACE_OBJECTS", "no-replace")
-            .set("GIT_ALLOC_LIMIT", "7m")
             .set("GIT_COMMITTER_NAME", "committer name")
             .set("GIT_COMMITTER_EMAIL", "committer email")
             .set("GIT_COMMITTER_DATE", default_date)
@@ -765,6 +889,7 @@ mod with_overrides {
             .set("EMAIL", "user email")
             .set("GIX_PACK_CACHE_MEMORY", "0")
             .set("GIT_NOTES_DISPLAY_REF", "refs/notes/review:refs/notes/*")
+            .set("GIT_DEFAULT_HASH", "sha256")
             .set("GIX_PARSE_PRECIOUS", "1")
             .set("GIX_OBJECT_CACHE_MEMORY", "5m")
             .set("GIX_CREDENTIALS_HELPER_STDERR", "creds-stderr")
@@ -936,10 +1061,10 @@ mod with_overrides {
             ("gitoxide.commit.committerDate", default_date),
             ("gitoxide.user.emailFallback", "user email"),
             ("notes.displayRef", "refs/notes/review:refs/notes/*"),
+            ("init.defaultObjectFormat", "sha256"),
             ("gitoxide.parsePrecious", "1"),
             ("core.deltaBaseCacheLimit", "0"),
             ("gitoxide.objects.cacheLimit", "5m"),
-            ("gitoxide.objects.allocLimit", "7m"),
             ("gitoxide.pathspec.icase", "pathspecs-icase"),
             ("gitoxide.pathspec.glob", "pathspecs-glob"),
             ("gitoxide.pathspec.noglob", "pathspecs-noglob"),
@@ -1172,7 +1297,13 @@ fn repository_transitions_do_not_inherit_repository_environment_overrides() -> g
         Ok(())
     }
 
-    let fixture = gix_testtools::scripted_fixture_read_only_needs_archive("make_worktree_relative_linking.sh")?;
+    let Some(fixture) =
+        gix_testtools::scripted_fixture_read_only_with_git_version("make_worktree_relative_linking.sh", |version| {
+            version >= (2, 48, 0)
+        })?
+    else {
+        return Ok(());
+    };
     let main = std::fs::canonicalize(fixture.join("main"))?;
     let main_git_dir = main.join(".git");
     let main_index_file = main.join(".git/index");

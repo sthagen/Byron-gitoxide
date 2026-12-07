@@ -1,8 +1,195 @@
 use gix_ref::bstr;
 use gix_testtools::{Result, TestResult};
 
+#[cfg(all(feature = "notify", target_os = "macos"))]
+#[test]
+fn linked_worktree_removal_notifies_through_shared_metadata() -> TestResult {
+    use std::time::{Duration, Instant};
+
+    let (repo, _fixture) = crate::basic_rw_repo()?;
+    let destinations = gix_testtools::tempfile::tempdir()?;
+    let linked = destinations.path().join("linked");
+    let main = repo.workdir().expect("the fixture has a main worktree");
+    let output = gix_testtools::git_command(main)
+        .args(["worktree", "add", "--detach"])
+        .arg(&linked)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "the disposable linked worktree is created: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut monitor = repo.monitor(gix::notify::Options {
+        worktree_coverage: None,
+        ..Default::default()
+    })?;
+    let opener = || gix::open_opts(main, crate::restricted());
+    for _ in 0..2 {
+        let outcome = monitor.service(Instant::now(), opener);
+        assert!(outcome.errors.is_empty(), "startup succeeds: {:?}", outcome.errors);
+    }
+    // The removed worktree lies outside the watched roots; its shared metadata must report it.
+    let output = gix_testtools::git_command(main)
+        .args(["worktree", "remove"])
+        .arg(&linked)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "Git removes the linked worktree: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (mut references, mut layout, mut removed) = (false, false, 0);
+    loop {
+        let outcome = monitor.service(Instant::now(), opener);
+        assert!(
+            outcome.errors.is_empty(),
+            "event-driven reconciliation succeeds: {:?}",
+            outcome.errors
+        );
+        references |= outcome.changes.references;
+        layout |= outcome.changes.layout;
+        removed += outcome.statistics.removed;
+        if references && layout && removed != 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "shared administrative events must invalidate references/layout and remove obsolete subscriptions"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!linked.exists(), "Git also removed the working directory");
+    Ok(())
+}
+
+#[cfg(feature = "worktree-mutation")]
+mod lock {
+    use gix::bstr::ByteSlice;
+
+    #[test]
+    fn set_lock_through_worktree_and_proxy_interoperates_with_git() -> gix_testtools::TestResult {
+        let (repo, _fixture) = crate::basic_rw_repo()?;
+        let destinations = gix_testtools::tempfile::TempDir::new()?;
+        let linked = repo
+            .prepare_add_worktree(
+                destinations.path().join("linked"),
+                gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
+                &|| false,
+            )?
+            .persist()?;
+        let worktree = linked.worktree().expect("linked worktree");
+        let proxy = repo.worktree_proxy_by_id("linked")?.expect("persisted registration");
+        let main = repo.workdir().expect("main checkout");
+
+        worktree.set_lock(Some("external storage".into()))?;
+        assert!(proxy.is_locked(), "the proxy sees the worktree's lock");
+        assert_eq!(
+            proxy.lock_reason()?,
+            Some("external storage".into()),
+            "proxy reads the reason"
+        );
+        assert!(
+            gix_testtools::git(main, "worktree list --porcelain")?.contains("locked external storage"),
+            "Git reads the reason written through the worktree API"
+        );
+        gix_testtools::git(main, "worktree unlock linked")?;
+        assert!(!worktree.is_locked(), "the worktree observes Git unlocking it");
+
+        gix_testtools::git(main, "worktree lock --reason git-reason linked")?;
+        let git_contents = std::fs::read(proxy.git_dir().join("locked"))?;
+        assert_eq!(
+            worktree.lock_reason()?,
+            Some("git-reason".into()),
+            "worktree reads Git's reason"
+        );
+        proxy.set_lock(Some("git-reason".into()))?;
+        assert_eq!(
+            std::fs::read(proxy.git_dir().join("locked"))?,
+            git_contents,
+            "the setter uses Git's on-disk encoding"
+        );
+        proxy.set_lock(Some(b"".as_bstr()))?;
+        assert!(worktree.is_locked(), "an empty reason still locks the worktree");
+        assert_eq!(worktree.lock_reason()?, Some("".into()), "the empty reason is retained");
+        proxy.set_lock(None)?;
+        worktree.set_lock(None)?;
+        assert!(!proxy.is_locked(), "unlocking is idempotent across handles");
+        assert!(proxy.lock_reason()?.is_none(), "an absent lock has no reason");
+
+        std::fs::remove_dir_all(proxy.base()?)?;
+        proxy.set_lock(Some("offline".into()))?;
+        assert!(
+            !proxy.is_prunable(),
+            "an offline worktree can be protected from pruning"
+        );
+        proxy.set_lock(None)?;
+        assert!(proxy.is_prunable(), "unlocking an offline worktree permits pruning");
+        Ok(())
+    }
+
+    #[test]
+    fn set_lock_rejects_the_main_worktree_without_changing_files() -> gix_testtools::TestResult {
+        let (repo, _fixture) = crate::basic_rw_repo()?;
+        let worktree = repo.worktree().expect("main worktree");
+        let lock_path = repo.git_dir().join("locked");
+        for reason in [Some("keep".into()), None] {
+            let err = worktree
+                .set_lock(reason)
+                .expect_err("the main worktree cannot be locked");
+            assert!(err.is_validation(), "main-worktree locking is invalid input");
+            assert!(!lock_path.exists(), "rejected operations create no lock file");
+        }
+        std::fs::write(&lock_path, b"unrelated contents")?;
+        assert!(
+            !worktree.is_locked(),
+            "an unrelated locked file does not lock the main worktree"
+        );
+        assert_eq!(
+            worktree.lock_reason()?,
+            None,
+            "the main worktree has no lock reason, regardless of unrelated files"
+        );
+        worktree
+            .set_lock(None)
+            .expect_err("the main worktree cannot be unlocked");
+        assert_eq!(
+            std::fs::read(lock_path)?,
+            b"unrelated contents",
+            "rejection preserves files"
+        );
+        Ok(())
+    }
+}
+
 #[cfg(feature = "worktree-mutation")]
 mod add {
+    #[test]
+    fn configure_related_repository_skip_rolls_back_worktree_registration() -> gix_testtools::TestResult {
+        use gix::{open::RelatedRepositoryKind, worktree::add::Head};
+        use std::ops::ControlFlow;
+
+        let (repo, _fixture) = crate::basic_rw_repo()?;
+        let destinations = gix_testtools::tempfile::TempDir::new()?;
+        let destination = destinations.path().join("skipped");
+        let repo = crate::restricted()
+            .configure_related_repository(|related, _| {
+                assert_eq!(related.kind, RelatedRepositoryKind::LinkedWorktree);
+                Ok(ControlFlow::Break(()))
+            })
+            .open(repo.git_dir())?;
+        let err = repo
+            .prepare_add_worktree(&destination, Head::Detached(repo.head_id()?.detach()), &|| false)
+            .expect_err("the callback skipped the new worktree");
+        assert!(
+            err.to_string().contains("Could not open a worktree repository"),
+            "{err}"
+        );
+        assert!(!destination.exists(), "the skipped checkout is rolled back");
+        assert!(repo.worktrees()?.is_empty(), "the skipped registration is rolled back");
+        Ok(())
+    }
+
     #[test]
     fn returned_repositories_and_preparation_have_absolute_paths() -> gix_testtools::TestResult {
         let (source, _fixture) = crate::basic_rw_repo()?;
@@ -22,7 +209,7 @@ mod add {
         let prepared = repo.prepare_add_worktree(
             destinations.path().join("linked"),
             gix::worktree::add::Head::Detached(commit_id),
-            &AtomicBool::default(),
+            &|| false,
         )?;
         assert!(
             prepared.repo().index_path().is_absolute(),
@@ -43,7 +230,7 @@ mod add {
             destinations.path().join("checked-out"),
             gix::worktree::add::Head::Detached(commit_id),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
         let proxy = repo.worktree_proxy_by_id("linked")?.expect("persisted registration");
         let strict = proxy.clone().into_repo()?;
@@ -92,7 +279,7 @@ mod add {
                     )?;
                     gix::worktree::add::Head::Attached(topic)
                 };
-                let prepared = repo.prepare_add_worktree(&path, head, &AtomicBool::default())?;
+                let prepared = repo.prepare_add_worktree(&path, head, &|| false)?;
                 assert_eq!(
                     prepared.repo().head_id()?.detach(),
                     commit_id,
@@ -128,7 +315,7 @@ mod add {
                 linked
                     .worktree()
                     .expect("persisted linked worktree remains available without its directory")
-                    .checkout(gix::progress::Discard, &AtomicBool::default())?;
+                    .checkout(gix::progress::Discard, &|| false)?;
                 assert!(path.join("this").is_file(), "later checkout restores tracked files");
                 assert!(linked.index_path().is_file(), "later checkout writes its index");
                 if git_supports_registration {
@@ -152,7 +339,7 @@ mod add {
             let prepared = repo.prepare_add_worktree(
                 &path,
                 gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
-                &AtomicBool::default(),
+                &|| false,
             )?;
             let git_dir = prepared.repo().git_dir().to_owned();
             if failure == "drop" {
@@ -162,7 +349,7 @@ mod add {
                     std::fs::create_dir(prepared.repo().index_path())?;
                 }
                 prepared
-                    .checkout(gix::progress::Discard, &AtomicBool::new(failure == "cancel"))
+                    .checkout(gix::progress::Discard, &|| failure == "cancel")
                     .expect_err("cancellation or an unwritable index fails checkout");
             }
             assert!(
@@ -175,41 +362,11 @@ mod add {
 
     #[test]
     fn interruption_during_checkout_never_writes_an_index() -> gix_testtools::TestResult {
-        use std::sync::{Arc, atomic::Ordering};
-
-        struct InterruptCheckout(Arc<AtomicBool>);
-        impl gix::progress::Count for InterruptCheckout {
-            fn set(&self, _: usize) {}
-            fn step(&self) -> usize {
-                0
-            }
-            fn inc_by(&self, _: usize) {}
-            fn counter(&self) -> gix::progress::StepShared {
-                // The checkout engine requests counters after the entry-point interruption checks.
-                self.0.store(true, Ordering::Relaxed);
-                gix::progress::Discard.counter()
-            }
-        }
-        impl gix::progress::Progress for InterruptCheckout {
-            fn init(&mut self, _: Option<usize>, _: Option<gix::progress::Unit>) {}
-            fn set_name(&mut self, _: String) {}
-            fn name(&self) -> Option<String> {
-                None
-            }
-            fn id(&self) -> gix::progress::Id {
-                gix::progress::UNKNOWN
-            }
-            fn message(&self, _: gix::progress::MessageLevel, _: String) {}
-        }
-        impl gix::progress::NestedProgress for InterruptCheckout {
-            type SubProgress = Self;
-            fn add_child(&mut self, _: impl Into<String>) -> Self {
-                Self(self.0.clone())
-            }
-            fn add_child_with_id(&mut self, name: impl Into<String>, _: gix::progress::Id) -> Self {
-                self.add_child(name)
-            }
-        }
+        use crate::util::InterruptCheckout;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
 
         for persisted in [false, true] {
             let (repo, _fixture) = crate::basic_rw_repo()?;
@@ -219,7 +376,7 @@ mod add {
             let prepared = repo.prepare_add_worktree(
                 &path,
                 gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
-                &should_interrupt,
+                &|| should_interrupt.load(Ordering::Relaxed),
             )?;
             let git_dir = prepared.repo().git_dir().to_owned();
             let index_path = prepared.repo().index_path().to_owned();
@@ -229,10 +386,10 @@ mod add {
                     .persist()?
                     .worktree()
                     .expect("persisted linked repository has a worktree")
-                    .checkout(progress, &should_interrupt)
+                    .checkout(progress, &|| should_interrupt.load(Ordering::Relaxed))
             } else {
                 prepared
-                    .checkout(progress, &should_interrupt)
+                    .checkout(progress, &|| should_interrupt.load(Ordering::Relaxed))
                     .map(|(_, outcome)| outcome)
             };
             let err = result.expect_err("interruption during checkout must be reported");
@@ -267,7 +424,7 @@ mod add {
             .prepare_add_worktree(
                 &path,
                 gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
-                &AtomicBool::default(),
+                &|| false,
             )?
             .persist()?;
         let keep = path.join("keep");
@@ -275,7 +432,7 @@ mod add {
         linked
             .worktree()
             .expect("linked repository has a worktree")
-            .checkout(gix::progress::Discard, &AtomicBool::default())
+            .checkout(gix::progress::Discard, &|| false)
             .expect_err("existing data is not an initial checkout destination");
         assert_eq!(std::fs::read(&keep)?, b"user data", "checkout must preserve user files");
         assert!(
@@ -286,7 +443,7 @@ mod add {
         linked
             .worktree()
             .expect("linked repository has a worktree")
-            .checkout(gix::progress::Discard, &AtomicBool::new(true))
+            .checkout(gix::progress::Discard, &|| true)
             .expect_err("cancellation retains persistence");
         assert!(
             linked.git_dir().is_dir(),
@@ -295,11 +452,11 @@ mod add {
         linked
             .worktree()
             .expect("linked repository has a worktree")
-            .checkout(gix::progress::Discard, &AtomicBool::default())?;
+            .checkout(gix::progress::Discard, &|| false)?;
         linked
             .worktree()
             .expect("linked repository has a worktree")
-            .checkout(gix::progress::Discard, &AtomicBool::default())
+            .checkout(gix::progress::Discard, &|| false)
             .expect_err("initial checkout does not overwrite an existing index");
         Ok(())
     }
@@ -310,7 +467,7 @@ mod add {
         let err = repo
             .worktree()
             .expect("source repository has a main worktree")
-            .checkout(gix::progress::Discard, &AtomicBool::default())
+            .checkout(gix::progress::Discard, &|| false)
             .expect_err("initial checkout is restricted to linked worktrees");
         assert!(
             err.to_string().contains("Initial checkout requires a linked worktree"),
@@ -328,7 +485,7 @@ mod add {
             .prepare_add_worktree(
                 &path,
                 gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
-                &AtomicBool::default(),
+                &|| false,
             )?
             .persist()?;
         let foreign = format!("gitdir: {}\n", repo.git_dir().display());
@@ -336,7 +493,7 @@ mod add {
         linked
             .worktree()
             .expect("linked repository has a worktree")
-            .checkout(gix::progress::Discard, &AtomicBool::default())
+            .checkout(gix::progress::Discard, &|| false)
             .expect_err("a foreign repository link cannot be overwritten");
         assert_eq!(
             std::fs::read_to_string(path.join(".git"))?,
@@ -358,7 +515,7 @@ mod add {
                 .prepare_add_worktree(
                     &path,
                     gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
-                    &AtomicBool::default(),
+                    &|| false,
                 )?
                 .persist()?;
             let target = destinations.path().join("target");
@@ -373,7 +530,7 @@ mod add {
             linked
                 .worktree()
                 .expect("linked repository has a worktree")
-                .checkout(gix::progress::Discard, &AtomicBool::default())
+                .checkout(gix::progress::Discard, &|| false)
                 .expect_err("initial checkout cannot follow a destination or link symlink");
             assert_eq!(std::fs::read_link(&symlink)?, target, "symlink is preserved");
             assert!(!linked.index_path().exists(), "refusal writes no index");
@@ -381,11 +538,111 @@ mod add {
         Ok(())
     }
 
-    use std::sync::atomic::AtomicBool;
-
     use gix::bstr::ByteSlice;
     use gix::refs::{FullName, transaction::PreviousValue};
     use gix_path::{into_bstr, to_unix_separators_on_windows};
+
+    #[test]
+    #[cfg(unix)]
+    fn shared_repository_permissions_match_git_with_shared_linking_files() -> gix_error::TestResult {
+        for umask in [0o022, 0o077] {
+            if gix_testtools::run_with_umask(umask)? {
+                check_shared_repository_permissions()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn check_shared_repository_permissions() -> gix_error::TestResult {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let mode =
+            |path: &std::path::Path| -> std::io::Result<u32> { Ok(fs::metadata(path)?.permissions().mode() & 0o7777) };
+        for (shared, worktree_config) in [("group", false), ("0640", false), ("false", false), ("0640", true)] {
+            let fixture = gix_testtools::scripted_fixture_writable_with_args(
+                "make_shared_repository.sh",
+                [shared, if worktree_config { "worktree" } else { "common" }],
+                gix_testtools::Creation::CopyFromReadOnly,
+            )?;
+            let source = gix::open_opts(fixture.path(), crate::restricted())?;
+            let work_dir = source.workdir().expect("source checkout").to_owned();
+            for attached in [true, false] {
+                let suffix = if attached { "attached" } else { "detached" };
+                let commit_id = source.head_id()?.detach();
+                let head = if attached {
+                    let topic = branch("gix-topic");
+                    source.reference(topic.clone(), commit_id, PreviousValue::MustNotExist, "create topic")?;
+                    gix::worktree::add::Head::Attached(topic)
+                } else {
+                    gix::worktree::add::Head::Detached(commit_id)
+                };
+                let parent = work_dir.join(format!("gix-{suffix}"));
+                let destination = parent.join("worktree");
+                let (created, _) = source.add_worktree(&destination, head, gix::progress::Discard, &|| false)?;
+                gix_testtools::git(
+                    &work_dir,
+                    &format!(
+                        "worktree add {} git-{suffix}/worktree HEAD",
+                        if attached { "-b git-topic" } else { "--detach" }
+                    ),
+                )?;
+                let git_parent = work_dir.join(format!("git-{suffix}"));
+                let git_destination = git_parent.join("worktree");
+                let git_repo = gix::open_opts(&git_destination, crate::restricted())?;
+                for (actual, expected) in [
+                    (source.common_dir().join("worktrees"), git_parent.clone()),
+                    (parent, git_parent),
+                    (destination.clone(), git_destination.clone()),
+                    (created.git_dir().to_owned(), git_repo.git_dir().to_owned()),
+                ] {
+                    assert_eq!(
+                        mode(&actual)?,
+                        mode(&expected)?,
+                        "shared={shared}: worktree directories follow Git's directory policy"
+                    );
+                }
+                for name in ["HEAD", "logs", "logs/HEAD", "index"] {
+                    assert_eq!(
+                        mode(&created.git_dir().join(name))?,
+                        mode(&git_repo.git_dir().join(name))?,
+                        "shared={shared}: {name} follows Git's metadata policy"
+                    );
+                }
+                if worktree_config {
+                    assert_eq!(
+                        mode(&created.git_dir().join("config.worktree"))?,
+                        mode(&git_repo.git_dir().join("config.worktree"))?,
+                        "copied worktree configuration uses the source repository's sharing policy"
+                    );
+                }
+                for path in [
+                    destination.join(".git"),
+                    created.git_dir().join("gitdir"),
+                    created.git_dir().join("commondir"),
+                ] {
+                    assert_eq!(
+                        mode(&path)?,
+                        mode(&git_repo.git_dir().join("HEAD"))?,
+                        "shared={shared}: linking files deliberately use the repository metadata policy"
+                    );
+                }
+                for name in ["this", "some-with-file"] {
+                    assert_eq!(
+                        mode(&destination.join(name))?,
+                        mode(&git_destination.join(name))?,
+                        "shared={shared}: checked-out {name} retains Git's ordinary filesystem permissions"
+                    );
+                }
+                assert_eq!(
+                    gix_testtools::git(&destination, "status --porcelain")?,
+                    "",
+                    "permissions do not change checkout contents"
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn initial_head_reflog_respects_configuration_like_git() -> gix_testtools::TestResult {
@@ -446,7 +703,7 @@ mod add {
                         gix::worktree::add::Head::Detached(commit_id)
                     },
                     gix::progress::Discard,
-                    &AtomicBool::default(),
+                    &|| false,
                 )?;
                 assert_eq!(
                     created.head_id()?,
@@ -543,7 +800,7 @@ mod add {
                             &destination,
                             gix::worktree::add::Head::Attached(name.clone()),
                             gix::progress::Discard,
-                            &AtomicBool::default(),
+                            &|| false,
                         )
                         .expect_err("the operation's original branch remains reserved");
                     match err
@@ -582,7 +839,7 @@ mod add {
                     fixture.path().join("allowed"),
                     gix::worktree::add::Head::Attached(branch("available")),
                     gix::progress::Discard,
-                    &AtomicBool::default(),
+                    &|| false,
                 )?;
             }
         }
@@ -603,8 +860,222 @@ mod add {
             destinations.path().join("allowed"),
             gix::worktree::add::Head::Attached(branch("main")),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_checkout_directory_patterns_include_gitlinks_on_every_host() -> gix_testtools::TestResult {
+        let fixture = gix_testtools::scripted_fixture_writable_with_args(
+            "make_worktree_add_repos.sh",
+            ["sparse-gitlink"],
+            gix_testtools::Creation::Execute,
+        )?;
+        let source = gix::open_opts(fixture.path().join("main"), crate::restricted())?;
+        let (created, _) = source.add_worktree(
+            fixture.path().join("gix-created"),
+            gix::worktree::add::Head::Detached(source.head_id()?.detach()),
+            gix::progress::Discard,
+            &|| false,
+        )?;
+        sparse_checkout_matches_git(&created, &fixture.path().join("git-created"))
+    }
+
+    #[test]
+    fn sparse_checkout_inherits_main_and_linked_patterns_like_git() -> gix_testtools::TestResult {
+        for mode in ["cone", "non-cone"] {
+            let fixture = gix_testtools::scripted_fixture_writable_with_args(
+                "make_worktree_add_repos.sh",
+                ["sparse", mode, "inherit"],
+                gix_testtools::Creation::Execute,
+            )?;
+            for name in ["main", "linked"] {
+                let source = gix::open_opts(fixture.path().join(name), crate::restricted())?;
+                assert_eq!(
+                    source.index()?.is_sparse(),
+                    mode == "cone",
+                    "cone mode exercises a sparse source index"
+                );
+                let patterns = std::fs::read(source.git_dir().join("info/sparse-checkout"))?;
+                if name == "linked" {
+                    assert_ne!(
+                        patterns,
+                        std::fs::read(source.common_dir().join("info/sparse-checkout"))?,
+                        "the linked source selects different paths from the main worktree"
+                    );
+                }
+                let expected = fixture.path().join(format!("git-{name}"));
+                let (created, _) = source.add_worktree(
+                    fixture.path().join(format!("gix-{name}")),
+                    gix::worktree::add::Head::Detached(source.find_reference("target")?.peel_to_commit()?.id),
+                    gix::progress::Discard,
+                    &|| false,
+                )?;
+                assert_eq!(
+                    std::fs::read(created.git_dir().join("info/sparse-checkout"))?,
+                    patterns,
+                    "the new worktree inherits the {name} source's patterns"
+                );
+                sparse_checkout_matches_git(&created, &expected)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_checkout_preparation_copies_patterns_and_deferred_checkout_reads_destination() -> gix_testtools::TestResult
+    {
+        let fixture = gix_testtools::scripted_fixture_writable_with_args(
+            "make_worktree_add_repos.sh",
+            ["sparse", "cone", "deferred"],
+            gix_testtools::Creation::Execute,
+        )?;
+        let source = gix::open_opts(fixture.path().join("main"), crate::restricted())?;
+        let source_patterns = std::fs::read(source.git_dir().join("info/sparse-checkout"))?;
+        let prepared = source.prepare_add_worktree(
+            fixture.path().join("deferred"),
+            gix::worktree::add::Head::Detached(source.find_reference("target")?.peel_to_commit()?.id),
+            &|| false,
+        )?;
+        assert_eq!(
+            std::fs::read(prepared.repo().git_dir().join("info/sparse-checkout"))?,
+            source_patterns,
+            "preparation copies patterns even without checkout"
+        );
+        let created = prepared.persist()?;
+        assert!(!created.index_path().exists(), "persistence does not create the index");
+        let expected = fixture.path().join("git-deferred");
+        let expected_repo = gix::open_opts(&expected, crate::restricted())?;
+        // Intentionally alter the sparse-checkout patterns to ensure these aren't stale.
+        std::fs::copy(
+            expected_repo.git_dir().join("info/sparse-checkout"),
+            created.git_dir().join("info/sparse-checkout"),
+        )?;
+        created
+            .worktree()
+            .expect("persisted registration has a worktree")
+            .checkout(gix::progress::Discard, &|| false)?;
+        sparse_checkout_matches_git(&created, &expected)?;
+        assert_eq!(
+            std::fs::read(source.git_dir().join("info/sparse-checkout"))?,
+            source_patterns,
+            "changing destination patterns leaves the source unchanged"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_checkout_empty_missing_disabled_and_custom_cone_patterns_match_git() -> gix_testtools::TestResult {
+        for (cone, state) in [
+            (false, "missing"),
+            (true, "missing"),
+            (false, "empty"),
+            (true, "empty"),
+            (false, "disabled"),
+            (true, "directory"),
+            (true, "invalid-cone"),
+        ] {
+            let fixture = gix_testtools::scripted_fixture_writable_with_args(
+                "make_worktree_add_repos.sh",
+                ["sparse", if cone { "cone" } else { "non-cone" }, state],
+                gix_testtools::Creation::Execute,
+            )?;
+            let source = gix::open_opts(fixture.path().join("main"), crate::restricted())?;
+            let expected = fixture.path().join("git-created");
+            let (created, _) = source.add_worktree(
+                fixture.path().join("gix-created"),
+                gix::worktree::add::Head::Detached(source.find_reference("target")?.peel_to_commit()?.id),
+                gix::progress::Discard,
+                &|| false,
+            )?;
+            assert_eq!(
+                created.git_dir().join("info/sparse-checkout").exists(),
+                state != "missing" && state != "disabled",
+                "only an active, present patterns file is copied (cone={cone}, state={state})"
+            );
+            sparse_checkout_matches_git(&created, &expected)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_checkout_pattern_copy_errors_roll_back() -> gix_testtools::TestResult {
+        let fixture = gix_testtools::scripted_fixture_writable_with_args(
+            "make_worktree_add_repos.sh",
+            ["sparse", "non-cone", "unreadable"],
+            gix_testtools::Creation::Execute,
+        )?;
+        let source = gix::open_opts(fixture.path().join("main"), crate::restricted())?;
+        let patterns = source.git_dir().join("info/sparse-checkout");
+        let destination = fixture.path().join("rejected");
+        source
+            .prepare_add_worktree(
+                &destination,
+                gix::worktree::add::Head::Detached(source.head_id()?.detach()),
+                &|| false,
+            )
+            .expect_err("an unreadable active patterns file must fail preparation");
+        assert!(!destination.exists(), "copy failure removes the checkout directory");
+        assert!(source.worktrees()?.is_empty(), "copy failure removes the registration");
+        assert!(patterns.is_dir(), "copy failure leaves the source untouched");
+        Ok(())
+    }
+
+    fn sparse_checkout_matches_git(created: &gix::Repository, expected: &std::path::Path) -> gix_testtools::TestResult {
+        use std::fmt::Write;
+
+        let index = created.index()?;
+        assert!(
+            !index.is_sparse(),
+            "sparse checkout can retain a full index while we can't do better"
+        );
+        let work_dir = created.workdir().expect("new checkout");
+        let mut listing = String::new();
+        for entry in index.entries() {
+            let skip = entry.flags.contains(gix::index::entry::Flags::SKIP_WORKTREE);
+            let path = entry.path(&index);
+            writeln!(listing, "{} {}", if skip { 'S' } else { 'H' }, path)?;
+            let relative_path = gix_path::from_bstr(path)?;
+            assert_eq!(
+                work_dir.join(&relative_path).exists(),
+                !skip,
+                "persisted flags agree with materialized files at {path}"
+            );
+            assert_eq!(
+                work_dir.join(&relative_path).exists(),
+                expected.join(&relative_path).exists(),
+                "Git and gix materialize the same paths at {path}"
+            );
+            if !skip && entry.mode.is_submodule() {
+                assert!(
+                    work_dir.join(&relative_path).is_dir(),
+                    "included gitlinks materialize as directories at {path}"
+                );
+            } else if !skip {
+                assert_eq!(
+                    std::fs::read(work_dir.join(&relative_path))?,
+                    std::fs::read(expected.join(&relative_path))?,
+                    "Git and gix write identical contents at {path}"
+                );
+            }
+        }
+        assert_eq!(
+            listing,
+            std::fs::read_to_string(expected.with_extension("ls-files.baseline"))?,
+            "persisted skip-worktree flags match Git"
+        );
+        let items = created
+            .status(gix::progress::Discard)?
+            .into_iter(None)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert!(items.is_empty(), "gix recognizes a clean sparse checkout: {items:?}");
+        // Git status may rewrite the full index as sparse when index.sparse is enabled.
+        assert_eq!(
+            gix_testtools::git(work_dir, "status --porcelain")?,
+            "",
+            "Git recognizes a clean sparse checkout"
+        );
         Ok(())
     }
 
@@ -645,7 +1116,7 @@ mod add {
                 work_dir.join("gix-created"),
                 gix::worktree::add::Head::Detached(source.head_id()?.detach()),
                 gix::progress::Discard,
-                &AtomicBool::default(),
+                &|| false,
             )?;
             for (file, expected) in [("this", expected_eol), ("filtered", expected_filter)] {
                 let git_contents = std::fs::read(work_dir.join("git-created").join(file))?;
@@ -708,7 +1179,7 @@ mod add {
                 work_dir.join("gix-created"),
                 gix::worktree::add::Head::Detached(source.head_id()?.detach()),
                 gix::progress::Discard,
-                &AtomicBool::default(),
+                &|| false,
             )?;
             let git_contents = std::fs::read(work_dir.join("git-created/this"))?;
             assert_eq!(
@@ -741,7 +1212,7 @@ mod add {
             destinations.path().join("disabled"),
             gix::worktree::add::Head::Detached(commit_id),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
         assert!(
             !disabled.git_dir().join("config.worktree").exists(),
@@ -757,7 +1228,7 @@ mod add {
             destinations.path().join("missing"),
             gix::worktree::add::Head::Detached(commit_id),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
         assert!(
             !linked.git_dir().join("config.worktree").exists(),
@@ -771,7 +1242,7 @@ mod add {
                 &destination,
                 gix::worktree::add::Head::Detached(commit_id),
                 gix::progress::Discard,
-                &AtomicBool::default(),
+                &|| false,
             )
             .expect_err("invalid source configuration must not be silently dropped");
         assert!(
@@ -812,7 +1283,7 @@ mod add {
             group.join("linked"),
             gix::worktree::add::Head::Detached(commit_id),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
         assert_eq!(
             fs::read_to_string(linked.git_dir().join("gitdir"))?,
@@ -838,7 +1309,7 @@ mod add {
             group.join("another"),
             gix::worktree::add::Head::Detached(commit_id),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
         drop(linked);
         drop(repo);
@@ -893,7 +1364,7 @@ mod add {
                 destinations.path().join(name),
                 gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
                 gix::progress::Discard,
-                &AtomicBool::default(),
+                &|| false,
             )?;
             assert_eq!(
                 std::fs::read_to_string(linked.git_dir().join("gitdir"))?,
@@ -930,7 +1401,7 @@ mod add {
                     &destination,
                     gix::worktree::add::Head::Detached(commit_id),
                     gix::progress::Discard,
-                    &AtomicBool::default(),
+                    &|| false,
                 )
                 .expect_err("relative worktrees require a supported repository format version");
             assert_eq!(
@@ -992,7 +1463,7 @@ mod add {
                     &destination,
                     gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
                     gix::progress::Discard,
-                    &AtomicBool::default(),
+                    &|| false,
                 )
                 .expect_err("the shared config cannot safely be updated");
             if lock_config {
@@ -1045,7 +1516,7 @@ mod add {
             &attached_path,
             gix::worktree::add::Head::Attached(topic.clone()),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
         assert_eq!(attached.head_name()?, Some(topic));
         assert_eq!(attached.head_id()?.detach(), commit_id);
@@ -1063,7 +1534,7 @@ mod add {
             &detached_path,
             gix::worktree::add::Head::Detached(commit_id),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
         assert_eq!(detached.head_name()?, None);
         assert_eq!(detached.head_id()?.detach(), commit_id);
@@ -1100,7 +1571,7 @@ mod add {
             destinations.path().join("linked"),
             gix::worktree::add::Head::Attached(topic),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
         let linked_dir = linked.workdir().expect("linked checkout");
         let destination = destinations.path().join("rejected");
@@ -1122,7 +1593,7 @@ mod add {
                     &destination,
                     gix::worktree::add::Head::Attached(name.clone()),
                     gix::progress::Discard,
-                    &AtomicBool::default(),
+                    &|| false,
                 )
                 .expect_err("branches checked out in the main or linked worktree are protected");
             assert!(
@@ -1166,7 +1637,7 @@ mod add {
             &destination,
             gix::worktree::add::Head::Detached(source.head_id()?.detach()),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
         assert_eq!(
             created.git_dir().file_name(),
@@ -1233,7 +1704,7 @@ mod add {
                 work_dir.join("gix-created"),
                 gix::worktree::add::Head::Attached(topic.clone()),
                 gix::progress::Discard,
-                &AtomicBool::default(),
+                &|| false,
             )?;
             assert_eq!(
                 std::fs::read(created.workdir().expect("new checkout").join("this"))?,
@@ -1272,7 +1743,7 @@ mod add {
                         work_dir.join("rejected"),
                         gix::worktree::add::Head::Attached(branch(name)),
                         gix::progress::Discard,
-                        &AtomicBool::default(),
+                        &|| false,
                     )
                     .expect_err("validation uses the default namespace like Git");
                 assert!(
@@ -1316,7 +1787,7 @@ mod add {
                 &destination,
                 gix::worktree::add::Head::Attached(name.clone()),
                 gix::progress::Discard,
-                &AtomicBool::default(),
+                &|| false,
             )
             .expect_err("the main worktree's branch cannot be checked out twice");
         let expected_dirs = vec![work_dir.clone()];
@@ -1382,7 +1853,7 @@ mod add {
             &destination,
             gix::worktree::add::Head::Attached(main.clone()),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
 
         assert_eq!(worktree.head_name()?, Some(main));
@@ -1418,7 +1889,7 @@ mod add {
                 &destination,
                 gix::worktree::add::Head::Attached(main.clone()),
                 gix::progress::Discard,
-                &AtomicBool::default(),
+                &|| false,
             )
             .expect_err("the main branch is already checked out");
         assert!(
@@ -1431,13 +1902,12 @@ mod add {
         );
         assert!(!destination.exists(), "validation happens before creating files");
 
-        let interrupted = AtomicBool::new(true);
         let err = repo
             .add_worktree(
                 &destination,
                 gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
                 gix::progress::Discard,
-                &interrupted,
+                &|| true,
             )
             .expect_err("an already-interrupted operation does no work");
         assert!(matches!(
@@ -1454,7 +1924,7 @@ mod add {
                 &destination,
                 gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
                 gix::progress::Discard,
-                &AtomicBool::default(),
+                &|| false,
             )
             .expect_err("a non-empty destination is rejected");
         assert!(
@@ -1479,7 +1949,7 @@ mod add {
             &destination,
             gix::worktree::add::Head::Detached(commit_id),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
 
         std::fs::remove_dir_all(&destination)?;
@@ -1492,7 +1962,7 @@ mod add {
                     &destination,
                     gix::worktree::add::Head::Detached(commit_id),
                     gix::progress::Discard,
-                    &AtomicBool::default(),
+                    &|| false,
                 )
                 .expect_err("registered destinations cannot be reused");
             assert!(
@@ -1508,7 +1978,7 @@ mod add {
                     &case_variant,
                     gix::worktree::add::Head::Detached(commit_id),
                     gix::progress::Discard,
-                    &AtomicBool::default(),
+                    &|| false,
                 )
                 .expect_err("filesystem-equivalent casing cannot bypass registration");
             assert!(
@@ -1534,7 +2004,7 @@ mod add {
             &destination,
             gix::worktree::add::Head::Detached(commit_id),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
         std::fs::remove_dir_all(&destination)?;
 
@@ -1544,7 +2014,7 @@ mod add {
                 &alias,
                 gix::worktree::add::Head::Detached(commit_id),
                 gix::progress::Discard,
-                &AtomicBool::default(),
+                &|| false,
             )
             .expect_err("registered destinations are compared by their real paths");
         assert!(
@@ -1614,7 +2084,7 @@ mod remove {
 
     #[test]
     fn late_writes_to_both_roots_require_and_succeed_with_default_retries() -> gix_testtools::TestResult {
-        use std::sync::{Arc, Mutex, atomic::AtomicBool};
+        use std::sync::{Arc, Mutex};
         for max_retries in [0, gix::worktree::remove::Options::default().max_retries] {
             let (repo, _fixture) = crate::basic_rw_repo()?;
             let destinations = gix_testtools::tempfile::TempDir::new()?;
@@ -1623,7 +2093,7 @@ mod remove {
                 &path,
                 gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
                 gix::progress::Discard,
-                &AtomicBool::default(),
+                &|| false,
             )?;
             let git_dir = linked.git_dir().to_owned();
             let roots = Arc::new(Mutex::new(std::collections::HashMap::from([
@@ -1669,8 +2139,6 @@ mod remove {
         Ok(())
     }
 
-    use std::sync::atomic::AtomicBool;
-
     use gix::{
         refs::{FullName, transaction::PreviousValue},
         worktree::remove::Force,
@@ -1712,7 +2180,7 @@ mod remove {
                 &destination,
                 gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
                 gix::progress::Discard,
-                &AtomicBool::default(),
+                &|| false,
             )?;
             let private_git_dir = linked.git_dir().to_owned();
             drop(linked);
@@ -1770,7 +2238,7 @@ mod remove {
                 destination,
                 gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
                 gix::progress::Discard,
-                &AtomicBool::default(),
+                &|| false,
             )?;
         }
         let linked = gix::open_opts("one/shared", crate::restricted())?;
@@ -1824,7 +2292,7 @@ mod remove {
             &destination,
             gix::worktree::add::Head::Attached(topic.clone()),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
         let private_git_dir = linked.git_dir().to_owned();
         drop(linked);
@@ -1861,7 +2329,7 @@ mod remove {
             &destination,
             gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
         let private_git_dir = linked.git_dir().to_owned();
 
@@ -1889,7 +2357,7 @@ mod remove {
             &dirty_path,
             gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
         std::fs::write(dirty_path.join("untracked"), b"changes")?;
         drop(dirty);
@@ -1910,10 +2378,11 @@ mod remove {
             &locked_path,
             gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
         let private_git_dir = locked.git_dir().to_owned();
-        std::fs::write(private_git_dir.join("locked"), b"on external storage\n")?;
+        let lock_path = private_git_dir.join("locked");
+        std::fs::write(&lock_path, b"on external storage\n")?;
         drop(locked);
         let err = repo
             .remove_worktree(&locked_path, Force::DiscardChanges, gix::progress::Discard)
@@ -1924,7 +2393,52 @@ mod remove {
                 if path == &locked_path && reason == "on external storage"),
             "the lock and its reason are reported"
         );
+        std::fs::remove_file(&lock_path)?;
+        std::fs::create_dir(&lock_path)?;
+        let expected = std::fs::read(&lock_path).expect_err("the lock is a directory, not a readable file");
+        let err = repo
+            .remove_worktree(&locked_path, Force::DiscardChanges, gix::progress::Discard)
+            .expect_err("a lock that cannot be read must still prevent removal");
+        let proxy = repo
+            .worktree_proxy_by_id("locked")?
+            .expect("the worktree is still registered");
+        let linked = proxy.clone().into_repo()?;
+        for (err, git_dir) in [
+            (err, proxy.git_dir()),
+            (
+                proxy.lock_reason().expect_err("the proxy forwards the lock read error"),
+                proxy.git_dir(),
+            ),
+            (
+                linked
+                    .worktree()
+                    .expect("the linked repository has a worktree")
+                    .lock_reason()
+                    .expect_err("the worktree forwards the lock read error"),
+                linked.git_dir(),
+            ),
+        ] {
+            let io_err = err
+                .downcast_any_ref::<std::io::Error>()
+                .expect("the lock read error has an I/O source");
+            assert_eq!(io_err.kind(), expected.kind(), "the original I/O error is retained");
+            let expected_lock_path = git_dir.join("locked");
+            assert!(
+                err.to_string().contains(expected_lock_path.to_string_lossy().as_ref()),
+                "the error identifies the unreadable lock at {}. Got {err}",
+                expected_lock_path.display()
+            );
+        }
+        drop(linked);
+        assert!(locked_path.exists(), "the worktree is left intact on a lock read error");
+
+        std::fs::write(locked_path.join("untracked"), b"changes")?;
         repo.remove_worktree(&locked_path, Force::OverrideLock, gix::progress::Discard)?;
+        assert!(
+            !locked_path.exists(),
+            "overriding a lock still permits discarding changes"
+        );
+        assert!(!private_git_dir.exists(), "forced removal unregisters the worktree");
         Ok(())
     }
 
@@ -1937,7 +2451,7 @@ mod remove {
             &destination,
             gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
         let private_git_dir = linked.git_dir().to_owned();
         let untracked_path = destination.join("untracked");
@@ -1984,6 +2498,29 @@ mod remove {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn submodule_safety_check_does_not_follow_symlinks() -> gix_testtools::TestResult {
+        let fixture = gix_testtools::scripted_fixture_writable_with_args(
+            "make_worktree_with_symlinked_gitlink.sh",
+            None::<String>,
+            gix_testtools::Creation::Execute,
+        )?;
+        let repo = gix::open_opts(fixture.path().join("main"), crate::restricted())?;
+        let destination = fixture.path().join("linked");
+        let private_git_dir = gix::open_opts(&destination, crate::restricted())?.git_dir().to_owned();
+        let target = repo.workdir().expect("main worktree");
+
+        let err = repo
+            .remove_worktree(&destination, Force::Never, gix::progress::Discard)
+            .expect_err("the safety check must not inspect the symlink target");
+        assert!(err.is_validation(), "the symlink is rejected: {err:?}");
+        assert!(destination.is_dir(), "rejected removal retains the checkout");
+        assert!(private_git_dir.is_dir(), "rejected removal retains its registration");
+        assert!(target.is_dir(), "the unrelated repository remains intact");
+        Ok(())
+    }
+
+    #[test]
     fn initialized_submodules_require_force() -> gix_testtools::TestResult {
         let (repo, _fixture) = crate::basic_rw_repo()?;
         let destinations = gix_testtools::tempfile::TempDir::new()?;
@@ -1992,9 +2529,10 @@ mod remove {
             &destination,
             gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
-        std::fs::create_dir(linked.git_dir().join("modules"))?;
+        let private_git_dir = linked.git_dir().to_owned();
+        std::fs::create_dir(private_git_dir.join("modules"))?;
         drop(linked);
 
         let err = repo
@@ -2005,6 +2543,7 @@ mod remove {
             err.downcast_any_ref::<gix::worktree::remove::Error>(),
             Some(gix::worktree::remove::Error::ContainsSubmodule { .. })
         ));
+
         repo.remove_worktree(&destination, Force::DiscardChanges, gix::progress::Discard)?;
         Ok(())
     }
@@ -2018,7 +2557,7 @@ mod remove {
             &invalid_path,
             gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
         let private_git_dir = invalid.git_dir().to_owned();
         std::fs::write(invalid_path.join(".git"), "gitdir: ../elsewhere\n")?;
@@ -2039,7 +2578,7 @@ mod remove {
             &missing_path,
             gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
         let private_git_dir = missing.git_dir().to_owned();
         drop(missing);
@@ -2059,7 +2598,7 @@ mod remove {
             &blocked_path,
             gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
             gix::progress::Discard,
-            &AtomicBool::default(),
+            &|| false,
         )?;
         let private_git_dir = blocked.git_dir().to_owned();
         drop(blocked);
@@ -2084,7 +2623,7 @@ mod remove {
                 destination,
                 gix::worktree::add::Head::Detached(repo.head_id()?.detach()),
                 gix::progress::Discard,
-                &AtomicBool::default(),
+                &|| false,
             )?;
         }
 
@@ -2183,7 +2722,7 @@ fn archive() -> TestResult {
         stream,
         std::io::Cursor::new(&mut buf),
         gix_utils::progress::Discard,
-        &std::sync::atomic::AtomicBool::default(),
+        &|| false,
         Default::default(),
     )?;
     assert_eq!(buf.len(), expected_buffer_length(&repo), "default format is internal");
@@ -2243,8 +2782,12 @@ mod with_core_worktree_config {
     }
 
     #[test]
-    fn non_existing_relative() {
-        let repo = repo("relative-nonexisting-worktree");
+    fn non_existing_relative() -> TestResult {
+        let repo = crate::util::named_subrepo_opts(
+            "make_core_worktree_repo.sh",
+            "relative-nonexisting-worktree",
+            crate::restricted().filter_config_section(|_| true),
+        )?;
         assert_eq!(
             count_deleted(repo.git_dir()),
             0,
@@ -2253,9 +2796,9 @@ mod with_core_worktree_config {
 
         assert!(
             !repo.workdir().expect("configured").exists(),
-            "non-existing or invalid worktrees (this one is a file) are taken verbatim and \
-            may lead to errors later - just like in `git` and we explicitly do not try to be smart about it"
+            "an eligible relative core.worktree value may resolve to a missing path"
         );
+        Ok(())
     }
 
     #[test]
@@ -2395,7 +2938,10 @@ mod baseline {
                 match field {
                     f if f == "HEAD" => peeled = gix_hash::ObjectId::from_hex(value).expect("valid hash"),
                     f if f == "branch" => branch = Some(value.to_owned()),
-                    f if f == "locked" => locked = Some(value.to_owned()),
+                    f if f == "locked" => {
+                        let (reason, _) = gix::quote::ansi_c::undo(value).expect("Git C-quotes lock reasons as needed");
+                        locked = Some(reason.into_owned());
+                    }
                     f if f == "prunable" => prunable = Some(value.to_owned()),
                     _ => unreachable!("unknown field: {}", field),
                 }
@@ -2441,6 +2987,63 @@ fn worktree_listing_errors_preserve_io_errors() -> TestResult {
 }
 
 #[test]
+fn configure_related_repository_applies_to_linked_and_main_opens() -> TestResult {
+    use std::ops::ControlFlow::{Break, Continue};
+
+    use gix::{
+        config::tree::{Core, Key},
+        open::RelatedRepositoryKind,
+    };
+
+    let Some(dir) = gix_testtools::scripted_fixture_read_only_with_git_version("make_worktree_repo.sh", |version| {
+        version >= (2, 31, 0)
+    })?
+    else {
+        return Ok(());
+    };
+    let repo = crate::restricted()
+        .config_overrides_by_trust(|_, config| {
+            Ok(if config.integer("core.abbrev")? == Some(12) {
+                vec![Core::ABBREV.validated_assignment("14".into())?]
+            } else {
+                Vec::new()
+            })
+        })
+        .configure_related_repository(|related, _| {
+            assert!(related.git_dir.is_absolute(), "the target path can be used directly");
+            match related.kind {
+                RelatedRepositoryKind::LinkedWorktree if related.git_dir.ends_with("wt-a") => Ok(Continue(
+                    gix::open::Options::isolated().config_overrides([Core::ABBREV.validated_assignment("12".into())?]),
+                )),
+                RelatedRepositoryKind::MainRepository => {
+                    assert!(
+                        related.parent.git_dir().ends_with("wt-a"),
+                        "the linked worktree is the parent"
+                    );
+                    Ok(Break(()))
+                }
+                _ => Ok(Break(())),
+            }
+        })
+        .open(dir.join("repo"))?;
+    let linked = repo.worktree_proxy_by_id("wt-a")?.expect("worktree wt-a").into_repo()?;
+    assert_eq!(
+        linked.config_snapshot().integer("core.abbrev"),
+        Some(14),
+        "the linked worktree runs the inherited policy even when it receives replacement options"
+    );
+    let err = linked
+        .main_repo()
+        .expect_err("the inherited callback skipped the main repository");
+    assert!(err.to_string().contains(&repo.git_dir().display().to_string()), "{err}");
+    assert!(
+        repo.worktrees_including_main()?.any(|result| result.is_err()),
+        "traversal surfaces skips so callers know they did not see all worktrees"
+    );
+    Ok(())
+}
+
+#[test]
 fn from_bare_parent_repo() -> TestResult {
     let Some(dir) = gix_testtools::scripted_fixture_read_only_with_args_with_git_version(
         "make_worktree_repo.sh",
@@ -2470,11 +3073,21 @@ fn from_nonbare_parent_repo() -> TestResult {
 
 #[test]
 fn linked_worktree_proxy_base_with_relative_linking_files() -> TestResult {
-    let fixture = gix_testtools::scripted_fixture_read_only_needs_archive("make_worktree_relative_linking.sh")?;
-    let main = fixture.join("main");
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let Some(fixture) =
+        gix_testtools::scripted_fixture_read_only_with_git_version("make_worktree_relative_linking.sh", |version| {
+            version >= (2, 48, 0)
+        })?
+    else {
+        return Ok(());
+    };
+    let _cwd = gix_testtools::set_current_dir(&fixture)?;
     let linked = fixture.join("linked");
-    let private_git_dir = main.join(".git/worktrees/linked");
-    let repo = gix::open_opts(&main, crate::restricted())?;
+    let repo = gix::open_opts("main", crate::restricted())?;
+    assert!(repo.git_dir().is_relative(), "exercise a relative parent Git directory");
+    let private_git_dir = repo.git_dir().join("worktrees/linked");
     let worktrees = repo.worktrees()?;
     assert_eq!(worktrees.len(), 1, "the relative-path fixture has one linked worktree");
     let proxy = worktrees.into_iter().next().expect("one worktree");
@@ -2501,7 +3114,13 @@ fn linked_worktree_proxy_base_with_relative_linking_files() -> TestResult {
 #[test]
 #[cfg(unix)]
 fn linked_worktree_proxy_base_with_symlinked_main_repo() -> TestResult {
-    let fixture = gix_testtools::scripted_fixture_read_only_needs_archive("make_worktree_relative_linking.sh")?;
+    let Some(fixture) =
+        gix_testtools::scripted_fixture_read_only_with_git_version("make_worktree_relative_linking.sh", |version| {
+            version >= (2, 48, 0)
+        })?
+    else {
+        return Ok(());
+    };
     let linked = fixture.join("actual/linked");
     let main_symlink = fixture.join("main-symlink");
 
@@ -2589,7 +3208,7 @@ fn run_assertions(main_repo: gix::Repository, should_be_bare: bool) -> Result {
         );
         let worktree = main_repo.worktree().expect("not bare");
         assert!(
-            worktree.lock_reason().is_none(),
+            worktree.lock_reason()?.is_none(),
             "main worktrees, bare or not, are never locked"
         );
         assert!(!worktree.is_locked());
@@ -2631,8 +3250,11 @@ fn run_assertions(main_repo: gix::Repository, should_be_bare: bool) -> Result {
             !expected.bare,
             "only the main worktree can be bare, and we don't see it in this loop"
         );
-        let proxy_lock_reason = actual.lock_reason();
-        assert_eq!(proxy_lock_reason, expected.locked);
+        let proxy_lock_reason = actual.lock_reason()?;
+        assert_eq!(
+            proxy_lock_reason, expected.locked,
+            "lock reasons trim only the bytes that Git considers whitespace"
+        );
         let proxy_is_locked = actual.is_locked();
         assert_eq!(proxy_is_locked, proxy_lock_reason.is_some());
         assert_eq!(
@@ -2671,7 +3293,7 @@ fn run_assertions(main_repo: gix::Repository, should_be_bare: bool) -> Result {
         };
         let worktree = repo.worktree().expect("linked worktrees have at least a base path");
         assert!(!worktree.is_main());
-        assert_eq!(worktree.lock_reason(), proxy_lock_reason);
+        assert_eq!(worktree.lock_reason()?, proxy_lock_reason);
         assert_eq!(worktree.is_locked(), proxy_is_locked);
         assert_eq!(worktree.id()?, Some(proxy_id.as_ref()));
         assert_eq!(

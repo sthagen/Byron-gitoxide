@@ -1,5 +1,4 @@
 use gix_error::{Result, corruption, message};
-use std::sync::atomic::AtomicBool;
 
 use gix_error::{ResultExt, bail};
 use gix_object::WriteTo;
@@ -112,7 +111,7 @@ where
     pub fn verify_checksum(
         &self,
         progress: &mut dyn Progress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<gix_hash::ObjectId> {
         crate::verify::checksum_on_disk_or_mmap(
             self.path(),
@@ -126,6 +125,7 @@ where
 
     /// The most thorough validation of integrity of both index file and the corresponding pack data file, if provided.
     /// Returns the checksum of the index file, the traversal outcome and the given progress if the integrity check is successful.
+    /// All large-offset references are verified even if only the index is provided.
     ///
     /// If `pack` is provided, it is expected (and validated to be) the pack belonging to this index.
     /// It will be used to validate internal integrity of the pack before checking each objects integrity
@@ -145,18 +145,23 @@ where
         &self,
         pack: Option<PackContext<'_, F, D>>,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<integrity::Outcome>
     where
         C: crate::cache::DecodeEntry,
         F: Fn() -> C + Send + Clone,
         D: crate::FileData + Send + Sync,
     {
+        let _span = gix_trace::coarse!(
+            "gix_pack::index::verify_integrity",
+            decode_limits = ?pack.as_ref().map(|pack| pack.data.decode_limits())
+        );
         if let Some(first_invalid) = crate::verify::fan(&self.fan) {
             bail!(corruption(format!(
                 "The fan at index {first_invalid} is out of order as it's larger then the following value."
             )));
         }
+        self.verify_offsets(should_interrupt)?;
 
         match pack {
             Some(PackContext {
@@ -183,7 +188,6 @@ where
                         traversal,
                         thread_limit,
                         check: index::traverse::SafetyCheck::All,
-                        alloc_limit_bytes: pack.alloc_limit_bytes,
                         make_pack_lookup_cache,
                     },
                 )

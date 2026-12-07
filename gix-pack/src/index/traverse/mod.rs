@@ -1,5 +1,4 @@
 use gix_error::{Result, corruption};
-use std::sync::atomic::AtomicBool;
 
 use gix_error::{ErrorExt, ResultExt, bail, message};
 use gix_parallel as parallel;
@@ -29,9 +28,6 @@ pub struct Options<F> {
     pub thread_limit: Option<usize>,
     /// The kinds of safety checks to perform.
     pub check: SafetyCheck,
-    /// If `Some`, rejects individual allocations above the given number of bytes while resolving decoded object and
-    /// delta result buffers during delta-tree traversal. `Some(0)` rejects all non-empty allocations.
-    pub alloc_limit_bytes: Option<usize>,
     /// A function to create a pack cache
     pub make_pack_lookup_cache: F,
 }
@@ -42,7 +38,6 @@ impl Default for Options<fn() -> crate::cache::Never> {
             check: Default::default(),
             traversal: Default::default(),
             thread_limit: None,
-            alloc_limit_bytes: None,
             make_pack_lookup_cache: || crate::cache::Never,
         }
     }
@@ -85,13 +80,12 @@ where
         &self,
         pack: &crate::data::File<D>,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
         processor: Processor,
         Options {
             traversal,
             thread_limit,
             check,
-            alloc_limit_bytes,
             make_pack_lookup_cache,
         }: Options<F>,
     ) -> Result<Outcome>
@@ -118,11 +112,7 @@ where
                 processor,
                 progress,
                 should_interrupt,
-                with_index::Options {
-                    check,
-                    thread_limit,
-                    alloc_limit_bytes,
-                },
+                with_index::Options { check, thread_limit },
             ),
         }
     }
@@ -133,7 +123,7 @@ where
         check: SafetyCheck,
         pack_progress: &mut dyn Progress,
         index_progress: &mut dyn Progress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<gix_hash::ObjectId>
     where
         D: crate::FileData + Send + Sync,
@@ -178,7 +168,7 @@ where
             &|id, _| {
                 self.lookup(id)
                     .map(|index| {
-                        pack.entry(self.pack_offset_at_index(index))
+                        pack.entry(self.pack_offset_at_index(index)?)
                             .map(crate::data::decode::entry::ResolvedBase::InPack)
                     })
                     .transpose()

@@ -1,17 +1,15 @@
 #![no_main]
 
 use gix_error::Result;
-use gix_utils::progress;
 use gix_hash::Prefix;
 use gix_pack::multi_index;
-use gix_pack_fuzz::{empty_candidates, interrupt_flag, virtual_path};
+use gix_pack_fuzz::{empty_candidates, virtual_path};
+use gix_utils::progress;
 use libfuzzer_sys::fuzz_target;
 use std::hint::black_box;
 
-const ALLOC_LIMIT_BYTES: usize = 64 * 1024 * 1024;
-
 fn fuzz(input: &[u8]) -> Result<()> {
-    let index = match multi_index::File::from_data(input, virtual_path(".midx"), Some(ALLOC_LIMIT_BYTES)) {
+    let index = match multi_index::File::from_data(input, virtual_path(".midx")) {
         Ok(index) => index,
         Err(err) => {
             _ = black_box(err);
@@ -26,7 +24,7 @@ fn fuzz(input: &[u8]) -> Result<()> {
     _ = black_box(index.object_hash());
     _ = black_box(index.index_names());
     _ = black_box(index.checksum());
-    _ = black_box(index.verify_checksum(&mut progress::Discard, &interrupt_flag()));
+    _ = black_box(index.verify_checksum(&mut progress::Discard, &|| false));
     index.iter().take(8).for_each(|entry| {
         _ = black_box(entry);
     });

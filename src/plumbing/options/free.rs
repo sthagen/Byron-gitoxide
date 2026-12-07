@@ -35,6 +35,8 @@ pub mod commitgraph {
     #[derive(Debug, clap::Subcommand)]
     pub enum Subcommands {
         /// Verify the integrity of a commit graph
+        ///
+        /// Use the top-level --object-hash option to select the expected object format without opening a repository.
         Verify {
             /// The path to '.git/objects/info/', '.git/objects/info/commit-graphs/', or '.git/objects/info/commit-graph' to validate.
             path: PathBuf,
@@ -334,6 +336,9 @@ pub mod pack {
         #[derive(Debug, clap::Parser)]
         pub struct Platform {
             /// The path to the index file.
+            ///
+            /// Creating the default path uses the selected repository's sharing configuration when
+            /// that repository owns the destination. Other output paths use the process umask.
             #[clap(short = 'i', long, default_value = ".git/objects/pack/multi-pack-index")]
             pub multi_index_path: PathBuf,
 

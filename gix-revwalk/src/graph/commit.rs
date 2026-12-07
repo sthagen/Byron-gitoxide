@@ -6,12 +6,22 @@ use smallvec::SmallVec;
 use super::LazyCommit;
 use crate::graph::{Commit, Either, Generation};
 
-impl<'graph, 'cache> LazyCommit<'graph, 'cache> {
+impl<'graph, 'commit_graph> LazyCommit<'graph, 'commit_graph> {
+    /// Return the ID of this commit's root tree.
+    pub fn tree_id(&self) -> Result<gix_hash::ObjectId> {
+        match &self.backing {
+            Either::Left(buf) => gix_object::CommitRefIter::from_bytes(buf, self.object_hash).tree_id(),
+            Either::Right((commit_graph, pos)) => Ok(commit_graph.commit_at(*pos).root_tree_id().into()),
+        }
+    }
+
     /// Return an iterator over the parents of this commit.
-    pub fn iter_parents(&self) -> Parents<'graph, 'cache> {
+    pub fn iter_parents(&self) -> Parents<'graph, 'commit_graph> {
         let backing = match &self.backing {
             Either::Left(buf) => Either::Left(gix_object::CommitRefIter::from_bytes(buf, self.object_hash)),
-            Either::Right((cache, pos)) => Either::Right((*cache, cache.commit_at(*pos).iter_parents())),
+            Either::Right((commit_graph, pos)) => {
+                Either::Right((*commit_graph, commit_graph.commit_at(*pos).iter_parents()))
+            }
         };
         Parents { backing }
     }
@@ -25,7 +35,9 @@ impl<'graph, 'cache> LazyCommit<'graph, 'cache> {
             Either::Left(buf) => gix_object::CommitRefIter::from_bytes(buf, self.object_hash)
                 .committer()?
                 .seconds(),
-            Either::Right((cache, pos)) => cache.commit_at(*pos).committer_timestamp() as SecondsSinceUnixEpoch, // a cast as we cannot represent the error and trying seems overkill
+            Either::Right((commit_graph, pos)) => {
+                commit_graph.commit_at(*pos).committer_timestamp() as SecondsSinceUnixEpoch
+            } // a cast as we cannot represent the error and trying seems overkill
         })
     }
 
@@ -33,11 +45,23 @@ impl<'graph, 'cache> LazyCommit<'graph, 'cache> {
     pub fn generation(&self) -> Option<Generation> {
         match &self.backing {
             Either::Left(_) => None,
-            Either::Right((cache, pos)) => cache.commit_at(*pos).generation().into(),
+            Either::Right((commit_graph, pos)) => Some(commit_graph.commit_at(*pos).generation()),
         }
     }
 
-    /// Returns the generation of the commit and its commit-time, either from cache if available, or parsed from the object buffer.
+    /// Return the corrected commit date if all layers of the backing commit graph provide it.
+    ///
+    /// This can fail if an overflow offset in the commit graph is malformed.
+    pub fn corrected_commit_date(&self) -> Result<Option<u64>> {
+        match &self.backing {
+            Either::Right((commit_graph, pos)) if commit_graph.corrected_commit_dates_available() => {
+                commit_graph.commit_at(*pos).corrected_commit_date()
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Returns the generation of the commit and its commit-time, either from the commit-graph if available, or parsed from the object buffer.
     pub fn generation_and_timestamp(&self) -> Result<(Option<Generation>, SecondsSinceUnixEpoch)> {
         Ok(match &self.backing {
             Either::Left(buf) => (
@@ -46,12 +70,12 @@ impl<'graph, 'cache> LazyCommit<'graph, 'cache> {
                     .committer()?
                     .seconds(),
             ),
-            Either::Right((cache, pos)) => {
-                let commit = cache.commit_at(*pos);
+            Either::Right((commit_graph, pos)) => {
+                let commit = commit_graph.commit_at(*pos);
                 (
-                    commit.generation().into(),
+                    Some(commit.generation()),
                     // a cast as we cannot represent the error and trying seems overkill
-                    cache.commit_at(*pos).committer_timestamp() as SecondsSinceUnixEpoch,
+                    commit_graph.commit_at(*pos).committer_timestamp() as SecondsSinceUnixEpoch,
                 )
             }
         })
@@ -87,16 +111,17 @@ impl<'graph, 'cache> LazyCommit<'graph, 'cache> {
                     parents,
                     commit_time: timestamp.unwrap_or_default(),
                     generation: None,
+                    corrected_commit_date: None,
                     data,
                 }
             }
-            Either::Right((cache, pos)) => {
+            Either::Right((commit_graph, pos)) => {
                 let mut parents = SmallVec::default();
-                let commit = cache.commit_at(*pos);
+                let commit = commit_graph.commit_at(*pos);
                 for pos in commit.iter_parents() {
                     let pos =
                         pos.or_raise(|| corruption("Could not find commit position in graph when traversing parents"))?;
-                    parents.push(cache.commit_at(pos).id().to_owned());
+                    parents.push(commit_graph.commit_at(pos).id().to_owned());
                 }
                 let actual = commit.committer_timestamp();
                 Commit {
@@ -105,6 +130,7 @@ impl<'graph, 'cache> LazyCommit<'graph, 'cache> {
                         message!("Commit-graph time could not be presented as signed integer: {actual}").corrupted()
                     })?,
                     generation: Some(commit.generation()),
+                    corrected_commit_date: self.corrected_commit_date()?.and_then(std::num::NonZeroU64::new),
                     data,
                 }
             }
@@ -113,12 +139,12 @@ impl<'graph, 'cache> LazyCommit<'graph, 'cache> {
 }
 
 /// An iterator over the parents of a commit.
-pub struct Parents<'graph, 'cache> {
+pub struct Parents<'graph, 'commit_graph> {
     backing: Either<
         gix_object::CommitRefIter<'graph>,
         (
-            &'cache gix_commitgraph::Graph,
-            gix_commitgraph::file::commit::Parents<'cache>,
+            &'commit_graph gix_commitgraph::Graph,
+            gix_commitgraph::file::commit::Parents<'commit_graph>,
         ),
     >,
 }
@@ -143,8 +169,8 @@ impl Iterator for Parents<'_, '_> {
                 }
                 None
             }
-            Either::Right((cache, it)) => it.next().map(|r| {
-                r.map(|pos| cache.id_at(pos).to_owned())
+            Either::Right((commit_graph, it)) => it.next().map(|r| {
+                r.map(|pos| commit_graph.id_at(pos).to_owned())
                     .or_raise(|| corruption("An error occurred when parsing parents from the commit graph"))
             }),
         }

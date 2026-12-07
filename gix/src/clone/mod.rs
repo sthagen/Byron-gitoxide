@@ -1,6 +1,11 @@
 use gix_error::ResultExt;
+use gix_utils::AsBStr;
 
-use crate::{Result, bstr::BString, remote};
+use crate::{
+    Result,
+    bstr::{BStr, BString},
+    remote::{self, url::Location},
+};
 
 #[cfg(feature = "async-network-client")]
 use gix_transport::client::async_io::Transport;
@@ -17,8 +22,9 @@ type ConfigureConnectionFn = Box<dyn FnMut(&mut remote::Connection<'_, '_, '_, B
 pub struct PrepareFetch {
     /// A freshly initialized repository which is owned by us, or `None` if it was handed to the user
     repo: Option<crate::Repository>,
-    /// The name of the remote, which defaults to `origin` if not overridden.
-    remote_name: Option<BString>,
+    /// The explicit remote name for the clone. If `None`, use `clone.defaultRemoteName`, or `origin` if that key is unset.
+    /// The value read from `clone.defaultRemoteName` must be a valid symbolic remote name; otherwise the fetch fails.
+    remote_name: Option<remote::Name>,
     /// Additional config `values` that are applied in-memory before starting the fetch process.
     config_overrides: Vec<BString>,
     /// A function to configure a remote prior to fetching a pack.
@@ -29,9 +35,9 @@ pub struct PrepareFetch {
     /// Options for preparing a fetch operation.
     #[cfg(any(feature = "async-network-client", feature = "blocking-network-client"))]
     fetch_options: remote::ref_map::Options,
-    /// The url to clone from
+    /// The clone source, retaining the spelling used for URL rewrites and config.
     #[cfg_attr(not(feature = "blocking-network-client"), allow(dead_code))]
-    url: gix_url::Url,
+    url: Location,
     /// How to handle shallow clones
     #[cfg_attr(not(feature = "blocking-network-client"), allow(dead_code))]
     shallow: remote::fetch::Shallow,
@@ -88,6 +94,16 @@ impl PrepareFetch {
     /// Create a new repository at `path` with `create_opts` which is ready to clone from `url`, possibly after making additional adjustments to
     /// configuration and settings.
     ///
+    /// Pass the original URL bytes: rewrite rules match this spelling, and clone saves it in the remote's config.
+    /// A bare filesystem path is first made absolute without resolving symlinks for matching and saving.
+    /// Convert native paths with [`crate::path::into_bstr()`].
+    ///
+    /// [`Kind::Bare`][crate::create::Kind::Bare] uses Git's bare-clone branch layout and omits the default fetch and upstream
+    /// configuration. [`Kind::WithWorktree`][crate::create::Kind::WithWorktree] with `fetch_only()` clones without a checkout.
+    /// Explicit refspecs supplied through [`Self::configure_remote()`] are still honored and persisted.
+    /// For bare clones that callback receives no default refspecs; leaving it empty uses the bare
+    /// branch mapping for the initial fetch only.
+    ///
     /// Note that this is merely a handle to perform the actual connection to the remote, and if any of it fails the freshly initialized repository
     /// will be removed automatically as soon as this instance drops.
     ///
@@ -99,26 +115,23 @@ impl PrepareFetch {
     ///
     /// Similar to `git`, a missing user name and email configuration is not terminal and we will fill it in with dummy values. However,
     /// instead of deriving values from the system, ours are hardcoded to indicate what happened.
-    pub fn new<Url, E>(
-        url: Url,
+    pub fn new(
+        url: impl AsBStr,
         path: impl AsRef<std::path::Path>,
         kind: crate::create::Kind,
         create_opts: crate::create::Options,
         open_opts: crate::open::Options,
-    ) -> Result<Self>
-    where
-        Url: TryInto<gix_url::Url, Error = E>,
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        Self::new_inner(url.try_into().or_error()?, path.as_ref(), kind, create_opts, open_opts)
+    ) -> Result<Self> {
+        Self::new_inner(url.as_bstr(), path.as_ref(), kind, create_opts, open_opts)
     }
     fn new_inner(
-        mut url: gix_url::Url,
+        input: &BStr,
         path: &std::path::Path,
         kind: crate::create::Kind,
         mut create_opts: crate::create::Options,
         open_opts: crate::open::Options,
     ) -> Result<Self> {
+        let mut url = gix_url::parse(input)?;
         // Keep inherited repository paths from redirecting this clone into the caller's repository.
         let mut open_opts = open_opts.without_repository_environment_overrides();
         if create_opts.destination_must_be_empty.is_none() {
@@ -149,8 +162,20 @@ impl PrepareFetch {
             Err(_) => false,
         };
 
-        let mut repo = crate::ThreadSafeRepository::init_opts(path, kind, create_opts, open_opts)?.to_thread_local();
-        url.canonicalize(repo.options.current_dir_or_empty()).or_raise(|| {
+        // Clones adopt the remote's object format, so `init.defaultObjectFormat` doesn't apply.
+        let mut repo =
+            crate::ThreadSafeRepository::create_and_open(path, kind, create_opts, open_opts)?.to_thread_local();
+        let current_dir = repo.options.current_dir_or_empty();
+        let original = if url.scheme == gix_url::Scheme::File
+            && url.serialize_alternative_form
+            && !gix_path::is_absolute(gix_path::from_byte_slice(input)?)
+        {
+            let prefix = gix_path::to_unix_separators_on_windows(gix_path::into_bstr(current_dir)?);
+            gix_path::join_bstr_unix_pathsep(prefix, input).into_owned()
+        } else {
+            input.to_owned()
+        };
+        url.canonicalize(current_dir).or_raise(|| {
             gix_error::message!(
                 "Failed to turn the relative file url {:?} into an absolute one",
                 url.to_bstring()
@@ -158,7 +183,7 @@ impl PrepareFetch {
         })?;
         repo.committer_or_set_generic_fallback()?;
         Ok(PrepareFetch {
-            url,
+            url: Location::new(original, url),
             #[cfg(any(feature = "async-network-client", feature = "blocking-network-client"))]
             fetch_options: Default::default(),
             repo: Some(repo),
@@ -175,16 +200,17 @@ impl PrepareFetch {
     }
 }
 
-/// A utility to collect configuration on how to perform a checkout into a working tree,
-/// and when dropped without checking out successfully the fetched repository will be deleted from disk.
+/// A utility to collect configuration on how to perform a checkout into a working tree.
+/// Dropping it before [`Self::main_worktree()`] returns `Ok` deletes an initially empty clone destination.
+/// Interruption alone returns `Ok` with the fetched repository and a partial checkout outcome; callers must check
+/// the interrupt flag to determine whether checkout completed. The repository and partial worktree are retained
+/// so checkout can be completed without fetching again. Destinations with pre-existing files are always retained.
 #[must_use]
 #[cfg(feature = "worktree-mutation")]
 #[derive(Debug)]
 pub struct PrepareCheckout {
-    /// A freshly initialized repository which is owned by us, or `None` if it was successfully checked out.
+    /// A freshly initialized repository owned by us, or `None` once returned to the caller, including after interruption.
     pub(self) repo: Option<crate::Repository>,
-    /// The name of the reference to check out. If `None`, the reference pointed to by `HEAD` will be checked out.
-    pub(self) ref_name: Option<gix_ref::PartialName>,
     /// If `true`, drop removes the entire worktree. Otherwise leave it alone.
     pub(self) remove_worktree_on_drop: bool,
 }

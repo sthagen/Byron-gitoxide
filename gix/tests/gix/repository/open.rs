@@ -1,5 +1,5 @@
 use gix_testtools::TestResult;
-use std::borrow::Cow;
+use std::{borrow::Cow, path::Path};
 
 use gix::bstr::BString;
 use gix::config::tree::Key;
@@ -14,7 +14,9 @@ fn open_permissions_is_isolated() {
 
 #[test]
 #[serial_test::serial]
-fn discover_with_git_dir_environment_override_uses_it_and_sets_trust() -> TestResult {
+fn git_dir_environment_override_supplies_initial_trust() -> TestResult {
+    use gix::sec::Trust;
+
     let _environment = gix_testtools::isolate_git_environment()?;
     let fallback = gix_testtools::tempfile::TempDir::new()?;
     crate::init_repo_isolated(fallback.path(), gix::create::Kind::WithWorktree)?;
@@ -24,21 +26,193 @@ fn discover_with_git_dir_environment_override_uses_it_and_sets_trust() -> TestRe
         .unset("GIT_WORK_TREE")
         .set("GIT_DIR", overridden.git_dir().to_string_lossy().into_owned());
 
-    let repo = gix::ThreadSafeRepository::discover_with_environment_overrides_opts(
-        fallback.path(),
-        Default::default(),
-        gix_sec::trust::Mapping {
-            full: crate::restricted(),
-            reduced: crate::restricted(),
-        },
-    )?;
-
-    assert_eq!(
-        repo.git_dir(),
-        overridden.git_dir(),
-        "the git-dir from the environment replaces the fallback and opens without panicking on missing trust"
-    );
+    for (enforce, expected) in [(false, Trust::Full), (true, Trust::Reduced)] {
+        let open_options_by_trust = |options: gix::open::Options, trust| {
+            assert_eq!(
+                trust,
+                Trust::Full,
+                "the callback receives the selected repository's trust"
+            );
+            assert_eq!(
+                options.permissions,
+                gix::open::Permissions::all(),
+                "the callback receives full-trust defaults"
+            );
+            if enforce {
+                options.with_enforced_trust(Trust::Reduced)
+            } else {
+                gix::open::Options::isolated()
+            }
+        };
+        for repo in [
+            gix::ThreadSafeRepository::discover_with_environment_overrides_opts(
+                fallback.path(),
+                Default::default(),
+                open_options_by_trust,
+            )?,
+            gix::ThreadSafeRepository::open_with_environment_overrides(fallback.path(), open_options_by_trust)?,
+        ] {
+            assert_eq!(
+                repo.git_dir(),
+                overridden.git_dir(),
+                "the git-dir from the environment replaces the fallback"
+            );
+            assert_eq!(
+                repo.to_thread_local().git_dir_trust(),
+                expected,
+                "the callback may override trust; unset trust inherits the selected repository's trust"
+            );
+        }
+    }
     Ok(())
+}
+
+#[test]
+#[cfg(any(unix, windows))]
+fn discovery_checks_ownership_before_applying_open_trust() -> TestResult {
+    use gix::{discover::upwards, sec::Trust};
+
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let git_dir = fixture.join("missing-common.git");
+    let options = upwards::Options {
+        trust: upwards::TrustPolicy::Required(Trust::Full),
+        ..Default::default()
+    };
+    for result in [
+        gix::discover_opts(
+            &git_dir,
+            options,
+            crate::restricted().with_enforced_trust(Trust::Reduced),
+        ),
+        crate::restricted().with_trust(Trust::Reduced).discover(&git_dir),
+    ] {
+        let err = result.expect_err("discovery cannot check ownership of the missing common directory");
+        assert!(
+            err.to_string().contains("Could not determine trust level for path"),
+            "the opening trust override must not skip discovery's ownership check: {err}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn options_open_and_discover_honor_initial_and_enforced_trust() -> TestResult {
+    use gix::{discover::upwards, sec::Trust};
+
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let worktree = fixture.join("promoted");
+    let git_dir = worktree.join(".git");
+    let subdir = worktree.join("subdir");
+    let bare = fixture.join("bare.git");
+    type Select = fn(gix::open::Options, &Path) -> gix::Result<gix::Repository>;
+    let check_trust = |start: &Path, select: Select| -> TestResult {
+        let mut approved = crate::restricted().system_config_path(fixture.join("trusted-worktrees.config"));
+        approved.permissions.config.system = true;
+        for (options, expected, reason) in [
+            (
+                crate::restricted().with_trust(Trust::Reduced),
+                Trust::Reduced,
+                "explicit trust takes precedence over ownership",
+            ),
+            (
+                approved.clone_without_trust().with_trust(Trust::Reduced),
+                Trust::Full,
+                "safe.directory can promote initial trust",
+            ),
+            (
+                approved.with_enforced_trust(Trust::Reduced),
+                Trust::Reduced,
+                "safe.directory cannot promote enforced trust",
+            ),
+        ] {
+            let repo = select(options, start)?;
+            assert_eq!(repo.git_dir(), git_dir, "open the selected repository from {start:?}");
+            assert_eq!(repo.git_dir_trust(), expected, "{reason} when opening from {start:?}");
+        }
+        Ok(())
+    };
+
+    check_trust(&subdir, |options, start| {
+        options.discover_with_environment_overrides(start)
+    })?;
+    check_trust(&subdir, |options, start| {
+        gix::discover_with_environment_overrides_opts(start, Default::default(), options)
+    })?;
+
+    let environment = gix_testtools::Env::new().set("GIT_DIR", bare.display().to_string());
+    check_trust(&subdir, |options, start| options.discover(start))?;
+    check_trust(&subdir, |options, start| {
+        gix::discover_opts(
+            start,
+            upwards::Options {
+                trust: upwards::TrustPolicy::Required(Trust::Full),
+                ..Default::default()
+            },
+            options,
+        )
+    })?;
+    let repo = gix::discover_opts(
+        &subdir,
+        upwards::Options {
+            trust: upwards::TrustPolicy::Assume(Trust::Reduced),
+            ..Default::default()
+        },
+        crate::restricted(),
+    )?;
+    assert_eq!(
+        repo.git_dir_trust(),
+        Trust::Reduced,
+        "without an open trust override, the discovery policy supplies initial trust"
+    );
+    check_trust(&subdir, |options, start| {
+        gix::ThreadSafeRepository::discover_opts(start, Default::default(), |_, _| options).map(Into::into)
+    })?;
+    let repo = gix::ThreadSafeRepository::discover_opts(
+        &subdir,
+        upwards::Options {
+            trust: upwards::TrustPolicy::Assume(Trust::Reduced),
+            ..Default::default()
+        },
+        |options, trust| {
+            assert_eq!(
+                trust,
+                Trust::Reduced,
+                "the callback receives trust from upward discovery"
+            );
+            assert_eq!(
+                options.permissions,
+                gix::open::Permissions::secure(),
+                "the callback receives reduced-trust defaults"
+            );
+            crate::restricted().config_overrides(["core.abbrev=12"])
+        },
+    )?
+    .to_thread_local();
+    assert_eq!(
+        repo.git_dir_trust(),
+        Trust::Reduced,
+        "replacement options inherit discovery trust when they do not specify trust"
+    );
+    assert_eq!(
+        repo.config_snapshot().integer("core.abbrev"),
+        Some(12),
+        "opening uses the options returned by the callback"
+    );
+    check_trust(&worktree, |options, start| options.open(start))?;
+
+    let _environment = environment.set("GIT_DIR", git_dir.display().to_string());
+    check_trust(&bare, |options, start| {
+        options.discover_with_environment_overrides(start)
+    })?;
+    check_trust(&bare, |options, start| {
+        gix::discover_with_environment_overrides_opts(start, Default::default(), options)
+    })
 }
 
 #[test]
@@ -81,6 +255,488 @@ fn core_worktree_cli_override_does_not_override_bare() -> TestResult {
         "core.worktree from -c does not override core.bare in Git"
     );
     assert!(repo.is_bare(), "the CLI override leaves the bare repository bare");
+    Ok(())
+}
+
+#[test]
+fn enforced_full_trust_keeps_the_configured_checkout() -> TestResult {
+    use gix::sec::Trust;
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let repo = gix::open_opts(
+        fixture.join("demoted"),
+        crate::restricted()
+            .with_enforced_trust(Trust::Full)
+            .bail_if_untrusted(true),
+    )?;
+    assert_eq!(repo.git_dir_trust(), Trust::Full, "the caller decided repository trust");
+    assert_eq!(
+        repo.workdir(),
+        Some(fixture.join("missing").as_path()),
+        "the local checkout setting stays eligible even when ownership cannot be checked"
+    );
+    Ok(())
+}
+
+#[test]
+fn enforced_reduced_trust_survives_safe_directory_and_reload() -> TestResult {
+    use gix::{bstr::ByteSlice, config::tree::Diff, sec::Trust};
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let path = fixture.join("promoted");
+    let mut options = crate::restricted()
+        .with_enforced_trust(Trust::Reduced)
+        .config_overrides([Diff::ALGORITHM.validated_assignment("minimal".into())?])
+        .system_config_path(fixture.join("trusted-worktrees.config"));
+    options.permissions.config.system = true;
+    let mut repo = gix::open_opts(&path, options)?;
+    let reduced_limits = gix_pack::data::DecodeLimits {
+        max_entry_bytes: Some(64 * 1024 * 1024),
+        max_decode_workspace_bytes: Some(64 * 1024 * 1024),
+    };
+    assert_eq!(
+        repo.git_dir_trust(),
+        Trust::Reduced,
+        "safe.directory cannot promote enforced trust"
+    );
+    assert!(
+        repo.config_snapshot()
+            .plumbing()
+            .to_bstring()
+            .contains_str("algorithm = histogram # Bound the search on repeated lines"),
+        "the serialized diff setting explains why Histogram was selected"
+    );
+    #[cfg(feature = "blob-diff")]
+    assert_eq!(
+        repo.diff_algorithm()?,
+        gix::diff::blob::Algorithm::Histogram,
+        "reduced trust selects Histogram over the configured algorithm"
+    );
+    assert_eq!(
+        repo.workdir(),
+        Some(path.as_path()),
+        "the local checkout setting stays ineligible"
+    );
+    assert_eq!(
+        repo.objects.store_ref().decode_limits(),
+        reduced_limits,
+        "reduced trust sets both size limits"
+    );
+    assert_eq!(
+        repo.reload()?.git_dir_trust(),
+        Trust::Reduced,
+        "reload retains enforcement"
+    );
+    assert_eq!(
+        repo.objects.store_ref().decode_limits(),
+        reduced_limits,
+        "reload retains both size limits"
+    );
+    let err = repo
+        .reload_with(|options| options.bail_if_untrusted(true))
+        .expect_err("strict opening requires full trust");
+    assert!(err.is_permission_denied(), "enforced reduced trust fails a strict open");
+    repo.reload_with(|options| options.with_enforced_trust(None))?;
+    assert_eq!(
+        repo.git_dir_trust(),
+        Trust::Full,
+        "clearing enforcement restores automatic trust"
+    );
+    #[cfg(feature = "blob-diff")]
+    assert_eq!(
+        repo.diff_algorithm()?,
+        gix::diff::blob::Algorithm::MyersMinimal,
+        "full trust restores the configured diff algorithm"
+    );
+    assert_eq!(
+        repo.objects.store_ref().decode_limits(),
+        gix_pack::data::DecodeLimits::default(),
+        "full trust defaults to no size limits"
+    );
+    Ok(())
+}
+
+#[test]
+fn size_limits_accept_only_trusted_configuration() -> TestResult {
+    use gix::sec::Trust;
+    use gix_pack::data::DecodeLimits;
+    use std::io::Write as _;
+
+    let (fixture, ()) =
+        gix_testtools::scripted_fixture_read_only_with_post("make_repository_trust.sh", 2, |fixture| {
+            if let gix_testtools::FixtureState::Uninitialized(path) = fixture {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(path.join("promoted/.git/config"))?
+                    .write_all(
+                        b"
+[gitoxide \"objects\"]
+    maxDecodeWorkspaceBytes = 2m
+    maxPackEntryBytes = 0
+",
+                    )?;
+            }
+            Ok(())
+        })?;
+    let path = fixture.join("promoted");
+    let full = gix::open_opts(&path, crate::restricted().with_enforced_trust(Trust::Full))?;
+    assert_eq!(
+        full.objects.store_ref().decode_limits(),
+        DecodeLimits {
+            max_entry_bytes: None,
+            max_decode_workspace_bytes: Some(2 * 1024 * 1024),
+        },
+        "trusted repository settings configure each limit independently"
+    );
+    let reduced = gix::open_opts(
+        &path,
+        crate::restricted()
+            .with_enforced_trust(Trust::Reduced)
+            .config_overrides(["gitoxide.objects.maxPackEntryBytes=4m", "core.bigFileThreshold=1"]),
+    )?;
+    assert_eq!(
+        reduced.objects.store_ref().decode_limits(),
+        DecodeLimits {
+            max_entry_bytes: Some(4 * 1024 * 1024),
+            max_decode_workspace_bytes: Some(64 * 1024 * 1024),
+        },
+        "reduced trust ignores local limits and accepts a trusted override independently of core.bigFileThreshold"
+    );
+    let disabled = gix::open_opts(
+        &path,
+        crate::restricted()
+            .with_enforced_trust(Trust::Reduced)
+            .config_overrides(["gitoxide.objects.maxDecodeWorkspaceBytes=0"]),
+    )?;
+    assert_eq!(
+        disabled.objects.store_ref().decode_limits(),
+        DecodeLimits {
+            max_entry_bytes: Some(64 * 1024 * 1024),
+            max_decode_workspace_bytes: None,
+        },
+        "an explicit zero disables only the selected limit"
+    );
+    Ok(())
+}
+
+#[test]
+fn enforced_trust_is_local_to_the_opened_worktree() -> TestResult {
+    use gix::{config::tree::Core, sec::Trust};
+    let fixture = gix_testtools::scripted_fixture_read_only("make_worktree_repo.sh")?;
+    let options = || {
+        crate::restricted()
+            .with_enforced_trust(Trust::Reduced)
+            .config_overrides_by_trust(|trust, _| {
+                let abbrev = match trust {
+                    Trust::Reduced => "12",
+                    Trust::Full => "14",
+                };
+                Ok(vec![Core::ABBREV.validated_assignment(abbrev.into())?])
+            })
+    };
+    let mut main = gix::open_opts(fixture.join("repo"), options())?;
+    assert_eq!(
+        main.config_snapshot().integer("core.abbrev"),
+        Some(12),
+        "the main repository applies its own trust policy"
+    );
+    let linked = main
+        .worktree_proxy_by_id("wt-a")?
+        .expect("the fixture has a registered worktree")
+        .into_repo()?;
+    assert_eq!(
+        linked.git_dir_trust(),
+        Trust::Full,
+        "a linked checkout determines its own trust"
+    );
+    assert_eq!(
+        linked.config_snapshot().integer("core.abbrev"),
+        Some(14),
+        "the linked checkout reruns the same callback with its own trust"
+    );
+    let linked = gix::open_opts(fixture.join("wt-a"), options())?;
+    assert_eq!(
+        linked.main_repo()?.git_dir_trust(),
+        Trust::Full,
+        "the main checkout determines its own trust"
+    );
+    main.reload_with(|options| options.with_enforced_trust(Trust::Full).bail_if_untrusted(true))?;
+    let err = main
+        .worktree_proxy_by_id("wt-deleted")?
+        .expect("the deleted checkout is still registered")
+        .into_repo_with_possibly_inaccessible_worktree()
+        .expect_err("a strict open must check the other checkout's ownership");
+    assert!(
+        err.is_permission_denied(),
+        "the main checkout's full trust is local to it"
+    );
+    Ok(())
+}
+
+#[test]
+fn safe_directory_promotion_applies_to_worktree_and_namespace() -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let mut options = crate::restricted()
+        .with_trust(gix::sec::Trust::Reduced)
+        .system_config_path(fixture.join("trusted-worktrees.config"))
+        .bail_if_untrusted(true);
+    options.permissions.config.system = true;
+    let repo = gix::open_opts(fixture.join("promoted"), options)?;
+    assert_eq!(
+        repo.git_dir_trust(),
+        gix::sec::Trust::Full,
+        "protected configuration approves the discovered checkout"
+    );
+    assert_eq!(
+        repo.workdir()
+            .expect("the approved repository has a checkout")
+            .canonicalize()?,
+        fixture.join("checkout").canonicalize()?,
+        "trust the configured worktree path after approval"
+    );
+    assert_eq!(
+        repo.namespace().map(gix_ref::Namespace::as_bstr),
+        Some("refs/namespaces/local/".into()),
+        "the reference store uses the promoted worktree configuration"
+    );
+    Ok(())
+}
+
+#[test]
+fn safe_directory_matches_the_discovered_checkout_or_bare_git_directory() -> TestResult {
+    use gix::sec::Trust;
+
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    let options = || {
+        let mut options = crate::restricted()
+            .with_trust(Trust::Reduced)
+            .system_config_path(fixture.join("trusted-git-dirs.config"));
+        options.permissions.config.system = true;
+        options
+    };
+    for name in ["promoted", "declared-bare"] {
+        let path = fixture.join(name);
+        let repo = gix::open_opts(&path, options())?;
+        assert_eq!(
+            repo.git_dir_trust(),
+            Trust::Reduced,
+            "{name}: only the Git directory was approved"
+        );
+        let err = gix::open_opts(&path, options().bail_if_untrusted(true))
+            .expect_err("strict opening requires approval of the discovered checkout");
+        assert!(err.is_permission_denied(), "{name}: an unapproved checkout is unsafe");
+        assert!(
+            err.to_string()
+                .contains(&format!("\"{}\"", path.canonicalize()?.display())),
+            "{name}: the error identifies the discovered checkout"
+        );
+    }
+    let repo = gix::open_opts(fixture.join("bare.git"), options().bail_if_untrusted(true))?;
+    assert_eq!(
+        repo.git_dir_trust(),
+        Trust::Full,
+        "a repository discovered without a checkout can be approved by its Git directory"
+    );
+    Ok(())
+}
+
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn late_worktree_demotion_applies_to_local_and_worktree_configuration() -> TestResult {
+    use gix::{config::tree::Core, sec::Trust};
+    let fixture = gix_testtools::scripted_fixture_read_only("make_repository_trust.sh")?;
+    for (initial_trust, system_config) in [
+        (Trust::Full, "fallback.config"),
+        (Trust::Reduced, "trusted-worktrees.config"),
+    ] {
+        let mut options = crate::restricted()
+            .with_trust(initial_trust)
+            .strict_config(true)
+            .system_config_path(fixture.join(system_config));
+        options.permissions.config.system = true;
+        let repo = gix::open_opts(fixture.join("demoted"), options)?;
+        assert_eq!(
+            repo.workdir(),
+            Some(fixture.join("demoted").as_path()),
+            "{system_config}: losing trust in core.worktree restores the inferred checkout"
+        );
+        assert_eq!(
+            repo.git_dir_trust(),
+            Trust::Reduced,
+            "{system_config}: failure to verify checkout ownership reduces trust"
+        );
+        assert_eq!(
+            repo.config_snapshot().trusted_program(Core::SSH_COMMAND)?,
+            Some("system-program".into()),
+            "{system_config}: a reduced-trust local section cannot supply a program"
+        );
+        assert_eq!(
+            repo.namespace().map(gix_ref::Namespace::as_bstr),
+            Some("refs/namespaces/system/".into()),
+            "{system_config}: the reference store falls back to the trusted namespace"
+        );
+        assert_eq!(
+            repo.config_snapshot()
+                .integer("gitoxide.core.defaultPackCacheMemoryLimit"),
+            Some(16 * 1024 * 1024),
+            "{system_config}: the cache policy uses final reduced trust"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn reduced_trust_caps_worker_counts() -> TestResult {
+    use gix::{
+        config::tree::{Checkout, Index, Pack},
+        sec::Trust,
+    };
+
+    let fixture = gix_testtools::scripted_fixture_read_only("make_basic_repo.sh")?;
+    let automatic = gix::parallel::num_threads(None).min(4) as i64;
+    for (overrides, expected) in [
+        (None, [automatic; 3]),
+        (
+            Some([
+                Pack::THREADS.validated_assignment("0".into())?,
+                Index::THREADS.validated_assignment("true".into())?,
+                Checkout::WORKERS.validated_assignment("-1".into())?,
+            ]),
+            [automatic; 3],
+        ),
+        (
+            Some([
+                Pack::THREADS.validated_assignment("2".into())?,
+                Index::THREADS.validated_assignment("false".into())?,
+                Checkout::WORKERS.validated_assignment("3".into())?,
+            ]),
+            [2, 1, 3],
+        ),
+        (
+            Some([
+                Pack::THREADS.validated_assignment("30".into())?,
+                Index::THREADS.validated_assignment("31".into())?,
+                Checkout::WORKERS.validated_assignment("32".into())?,
+            ]),
+            [4; 3],
+        ),
+    ] {
+        let repo = gix::open::Options::isolated()
+            .with_enforced_trust(Trust::Reduced)
+            .cli_overrides(overrides.into_iter().flatten())
+            .open(&fixture)?;
+        let snapshot = repo.config_snapshot();
+        let config = snapshot.plumbing();
+        assert_eq!(config.integer("pack.threads")?, Some(expected[0]), "cap pack workers");
+        assert_eq!(
+            config.integer("checkout.workers")?,
+            Some(expected[2]),
+            "cap checkout workers"
+        );
+        let index_threads = config.string("index.threads").expect("a configured index worker count");
+        assert_eq!(
+            Index::THREADS.try_into_index_threads(index_threads)? as i64,
+            expected[1],
+            "cap index decoding workers without changing an explicit false"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn config_overrides_by_trust_take_precedence_and_rerun_on_reload() -> TestResult {
+    use gix::{
+        bstr::ByteSlice,
+        config::tree::{Core, Pack, gitoxide},
+        error::ErrorExt,
+        sec::Trust,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    };
+
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let _environment = gix_testtools::Env::new().set("GIX_OBJECT_CACHE_MEMORY", "8m");
+    let fixture = gix_testtools::scripted_fixture_read_only("make_config_repos.sh")?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut options = gix::open::Options::isolated()
+        .with_enforced_trust(Trust::Reduced)
+        .cli_overrides([Core::DELTA_BASE_CACHE_LIMIT.validated_assignment("4m".into())?])
+        .config_overrides([
+            gitoxide::Objects::CACHE_LIMIT.validated_assignment("6m".into())?,
+            Pack::THREADS.validated_assignment("32".into())?,
+        ])
+        .config_overrides_by_trust({
+            let calls = Arc::clone(&calls);
+            move |trust, config| {
+                calls.fetch_add(1, Relaxed);
+                assert_eq!(
+                    config.integer("core.deltaBaseCacheLimit")?,
+                    Some(4 * 1024 * 1024),
+                    "the callback can inspect command-line configuration"
+                );
+                assert_eq!(
+                    config.integer("gitoxide.objects.cacheLimit")?,
+                    Some(8 * 1024 * 1024),
+                    "the callback can inspect environment overrides"
+                );
+                Ok(match trust {
+                    Trust::Reduced => vec![gitoxide::Objects::CACHE_LIMIT.validated_assignment("0".into())?],
+                    Trust::Full => Vec::new(),
+                })
+            }
+        });
+    options.permissions.env.objects = gix::sec::Permission::Allow;
+    let mut repo = options.open(fixture.join("object-caches"))?;
+    let snapshot = repo.config_snapshot();
+    let (value, section) = snapshot
+        .plumbing()
+        .raw_value_with_section_filter("gitoxide.objects.cacheLimit", gix::config::section::is_trusted)?;
+    assert_eq!(
+        value, "0",
+        "the policy takes precedence over environment and API overrides"
+    );
+    assert_eq!(
+        section.meta().source,
+        gix::config::Source::Api,
+        "the override is API configuration"
+    );
+    assert!(
+        section
+            .to_bstring()
+            .contains_str("# Applied by the repository opening trust policy"),
+        "serialized overrides explain their origin"
+    );
+    assert!(
+        !repo.objects.has_object_cache(),
+        "the policy applies before opening the object store"
+    );
+    assert_eq!(
+        snapshot.integer("core.deltaBaseCacheLimit"),
+        Some(4 * 1024 * 1024),
+        "the caller's policy replaces the default policy"
+    );
+    assert_eq!(
+        snapshot.integer("pack.threads"),
+        Some(32),
+        "a custom policy also replaces the caps"
+    );
+    assert_eq!(calls.load(Relaxed), 1, "the policy runs once per open");
+
+    repo.reload_with(|options| options.with_enforced_trust(Trust::Full))?;
+    assert_eq!(
+        repo.config_snapshot().integer("gitoxide.objects.cacheLimit"),
+        Some(8 * 1024 * 1024),
+        "a no-op policy restores the underlying value on reload"
+    );
+    assert_eq!(calls.load(Relaxed), 2, "reload reruns the same callback");
+    let err = repo
+        .reload_with(|options| {
+            options.config_overrides_by_trust(|_, _| Err(gix::error::not_found("trust policy error").raise()))
+        })
+        .expect_err("a failing policy stops the open");
+    assert!(err.is_not_found(), "the policy error retains its classification");
     Ok(())
 }
 
@@ -216,7 +872,7 @@ fn git_index_file_overrides_the_index_in_the_git_dir() -> TestResult {
     #[cfg(feature = "index")]
     {
         gix::index::File::from_state(gix::index::State::new(repo.object_hash()), index_file)
-            .write(Default::default())?;
+            .write(Default::default(), repo.refs.shared_repository_permissions)?;
         assert!(
             repo.index()?.entries().is_empty(),
             "the configured index is read, and it's initially empty"
@@ -358,7 +1014,7 @@ fn drive_relative_common_dir_is_rejected_during_opening() -> TestResult {
     );
     std::fs::write(git_dir.join("commondir"), b"C:other.git\n")?;
 
-    let err = gix::open_opts(git_dir, gix::open::Options::isolated().with(gix_sec::Trust::Full))
+    let err = gix::open_opts(git_dir, gix::open::Options::isolated().with_trust(gix_sec::Trust::Full))
         .expect_err("opening rejects an unresolved drive-relative common directory before loading stores");
     assert!(
         err.is_validation(),
@@ -429,7 +1085,7 @@ fn git_index_file_receives_writes_while_the_git_dir_index_is_locked() -> TestRes
     assert!(!index_file.exists());
     std::fs::write(repo.git_dir().join("index.lock"), [])?;
     let mut index = (**repo.index_or_empty()?).clone();
-    index.write(Default::default())?;
+    index.write(Default::default(), repo.refs.shared_repository_permissions)?;
 
     assert!(index_file.is_file(), "the write lands on the configured index");
     assert_eq!(
@@ -525,6 +1181,31 @@ fn worktree_of_natively_bare_repo() -> TestResult {
         "the shared config has core.bare=true, which a linked worktree inherits even though it has a workdir"
     );
     assert_eq!(repo.kind(), gix::repository::Kind::LinkedWorkTree);
+    Ok(())
+}
+
+#[test]
+fn worktree_of_bare_repo_with_uppercase_admin_directory() -> TestResult {
+    let (fixture, ()) = gix_testtools::scripted_fixture_read_only_with_post("make_worktree_repo.sh", 1, |fixture| {
+        if let gix_testtools::FixtureState::Uninitialized(path) = fixture {
+            let bare = path.join("natively-bare-repo");
+            // Use an intermediate name so the case change works on case-insensitive filesystems too.
+            std::fs::rename(bare.join("worktrees"), bare.join("worktrees-tmp"))?;
+            std::fs::rename(bare.join("worktrees-tmp"), bare.join("WORKTREES"))?;
+            std::fs::write(
+                path.join("worktree-of-natively-bare-repo/.git"),
+                "gitdir: ../natively-bare-repo/WORKTREES/worktree-of-natively-bare-repo\n",
+            )?;
+        }
+        Ok(())
+    })?;
+    let checkout = fixture.join("worktree-of-natively-bare-repo");
+    let repo = gix::open_opts(&checkout, gix::open::Options::isolated())?;
+    assert_eq!(
+        repo.workdir(),
+        Some(checkout.as_path()),
+        "commondir identifies the linked worktree even if the administrative path uses uppercase WORKTREES"
+    );
     Ok(())
 }
 
@@ -628,12 +1309,13 @@ fn non_bare_split_worktree() -> TestResult {
         assert!(repo.git_dir().is_dir());
         assert!(
             !repo.is_bare(),
-            "worktree is actually configured, and it's non-bare by configuration"
+            "core.bare describes the repository layout even when the checkout is unavailable"
         );
         assert_eq!(repo.kind(), gix::repository::Kind::Common);
         assert_eq!(
-            repo.workdir().expect("worktree is configured").is_dir(),
-            worktree_exists
+            repo.workdir().map(std::path::Path::is_dir),
+            worktree_exists.then_some(true),
+            "{name}: a split Git directory has no inferred checkout if its configured path loses trust"
         );
     }
     Ok(())
@@ -802,6 +1484,88 @@ mod object_format_extension {
     use gix_testtools::TestResult;
 
     #[test]
+    fn repository_extensions_follow_git_format_version() -> TestResult {
+        use gix_error::Class;
+
+        let fixtures = gix_testtools::scripted_fixture_read_only("make_config_repos.sh")?;
+        for (name, rejection) in [
+            ("unknown-extension-unversioned", None),
+            ("unknown-extension-0", None),
+            ("unknown-extension-1", Some(("futureExtension", Class::Unsupported))),
+            ("noop-v1-extension-0", Some(("NoOp-v1", Class::Validation))),
+            ("noop-v1-extension-1", None),
+            ("extension-subsection", Some(("noop", Class::Unsupported))),
+            ("unversioned-format-extensions", None),
+        ] {
+            let path = fixtures.join(name);
+            let git_status = std::fs::read_to_string(path.join("git-object-format.status"))?;
+            assert_eq!(
+                git_status.trim() == "0",
+                rejection.is_none(),
+                "Git's behavior for {name}: {}",
+                std::fs::read_to_string(path.join("git-object-format.stderr"))?
+            );
+
+            let repo = gix::open_opts(&path, gix::open::Options::isolated());
+            if let Some((extension, class)) = rejection {
+                let err = repo.expect_err("the extension prevents opening the repository");
+                assert_eq!(
+                    err.classify().next().map(|item| item.class()),
+                    Some(class),
+                    "the error class for {name}"
+                );
+                let diagnostic = err.probable_cause().to_string();
+                assert!(
+                    diagnostic.contains(&format!("extension=\"{extension}\"")),
+                    "the error identifies the extension in {name}: {diagnostic}"
+                );
+                if name == "extension-subsection" {
+                    assert!(
+                        diagnostic.contains("subsection=\"scope\""),
+                        "the error includes the subsection"
+                    );
+                }
+            } else {
+                #[cfg(feature = "sha1")]
+                {
+                    let git_hash = std::fs::read_to_string(path.join("git-object-format.stdout"))?;
+                    assert_eq!(
+                        repo?.object_hash().to_string(),
+                        git_hash.trim(),
+                        "the storage hash for {name}"
+                    );
+                }
+                #[cfg(not(feature = "sha1"))]
+                assert_eq!(
+                    repo.expect_err("the repository still requires SHA-1")
+                        .probable_cause()
+                        .to_string(),
+                    "Cannot handle objects formatted as \"sha1\"",
+                    "the storage hash is the only reason {name} cannot be opened"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_alternate_object_storage() -> TestResult {
+        let err = named_subrepo_opts(
+            "make_config_repos.sh",
+            "alternate-object-storage",
+            gix::open::Options::isolated(),
+        )
+        .expect_err("opening the default object store would ignore the configured location");
+        assert!(err.is_unsupported(), "alternate storage paths require backend support");
+        assert_eq!(
+            err.metadata().find_map(|metadata| metadata.get("extension")),
+            Some(&gix_error::MetadataValue::from("objectStorage")),
+            "the error identifies the storage extension"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rejects_object_format_on_v0_repo() -> TestResult {
         let mut error_snapshots = Vec::new();
         // objectFormat is a "v1-only" extension: git refuses to operate on a version-0 repo that
@@ -831,6 +1595,60 @@ mod object_format_extension {
                 0: extensions.objectFormat is a v1-only extension, but the repository format version is 0; set core.repositoryFormatVersion=1 to use it, or remove extensions.objectFormat to fall back to the default Sha1 format (if supported by this build),
         ]
         ");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_compat_object_format() -> TestResult {
+        let err = named_subrepo_opts(
+            "make_config_repos.sh",
+            "compat-object-format-with-repository-format-v1",
+            gix::open::Options::isolated(),
+        )
+        .expect_err("gix doesn't record the compatibility object IDs Git expects");
+        assert!(err.is_unsupported(), "the extension is known, but not implemented");
+        assert_eq!(
+            err.probable_cause().to_string(),
+            "extensions.compatObjectFormat is not supported",
+            "the error identifies the unsupported extension"
+        );
+
+        let err = named_subrepo_opts(
+            "make_config_repos.sh",
+            "compat-object-format-with-repository-format-v0",
+            gix::open::Options::isolated(),
+        )
+        .expect_err("compatObjectFormat is a v1-only extension");
+        assert!(err.is_validation(), "the contradictory configuration is invalid input");
+        assert_eq!(
+            err.probable_cause().to_string(),
+            "extensions.compatObjectFormat is a v1-only extension, but the repository format version is 0",
+            "the error identifies the extension that requires format version 1"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ignores_compat_object_format_without_repository_format_version() -> TestResult {
+        let repo = named_subrepo_opts(
+            "make_config_repos.sh",
+            "compat-object-format-without-repository-format-version",
+            gix::open::Options::isolated(),
+        );
+        #[cfg(feature = "sha1")]
+        assert_eq!(
+            repo?.object_hash(),
+            gix::hash::Kind::Sha1,
+            "the legacy format uses SHA-1"
+        );
+        #[cfg(not(feature = "sha1"))]
+        assert_eq!(
+            repo.expect_err("the legacy format requires SHA-1")
+                .probable_cause()
+                .to_string(),
+            "Cannot handle objects formatted as \"sha1\"",
+            "the error identifies the unavailable storage hash"
+        );
         Ok(())
     }
 
@@ -932,27 +1750,20 @@ mod submodules {
     fn discover_repo(name: impl AsRef<Path>) -> Result<gix::Repository> {
         let dir = gix_testtools::scripted_fixture_read_only("make_submodules.sh")?;
         let repo_dir = dir.join(name);
-        Ok(gix::ThreadSafeRepository::discover_opts(
-            repo_dir,
-            Default::default(),
-            gix_sec::trust::Mapping {
-                full: crate::restricted(),
-                reduced: crate::restricted(),
-            },
-        )?
-        .to_thread_local())
+        Ok(gix::discover_opts(repo_dir, Default::default(), crate::restricted())?)
     }
 }
 
 mod object_caches {
 
     use crate::util::named_subrepo_opts;
+    use gix::config::tree::{Core, Key, gitoxide};
     use gix_testtools::TestResult;
 
     #[test]
     fn default_git_and_custom_caches() -> TestResult {
         let opts = gix::open::Options::isolated();
-        let repo = named_subrepo_opts("make_config_repos.sh", "object-caches", opts)?;
+        let mut repo = named_subrepo_opts("make_config_repos.sh", "object-caches", opts)?;
         assert_eq!(
             repo.objects.has_object_cache(),
             cfg!(feature = "max-performance"),
@@ -962,6 +1773,81 @@ mod object_caches {
             repo.objects.has_pack_cache(),
             cfg!(feature = "max-performance"),
             "configured pack caching requires the performance feature"
+        );
+        let overrides = [
+            Core::DELTA_BASE_CACHE_LIMIT.validated_assignment("128m".into())?,
+            gitoxide::Core::DEFAULT_PACK_CACHE_MEMORY_LIMIT.validated_assignment("128m".into())?,
+            gitoxide::Objects::CACHE_LIMIT.validated_assignment("128m".into())?,
+        ];
+        repo.reload_with(|options| {
+            options
+                .with_enforced_trust(gix::sec::Trust::Reduced)
+                .config_overrides(overrides)
+        })?;
+        for key in [
+            "core.deltaBaseCacheLimit",
+            "gitoxide.core.defaultPackCacheMemoryLimit",
+            "gitoxide.objects.cacheLimit",
+        ] {
+            assert_eq!(repo.config_snapshot().integer(key), Some(16 * 1024 * 1024), "cap {key}");
+        }
+        assert_eq!(repo.objects.has_object_cache(), cfg!(feature = "max-performance"));
+        assert_eq!(repo.objects.has_pack_cache(), cfg!(feature = "max-performance"));
+
+        repo.reload_with(|options| options.with_enforced_trust(gix::sec::Trust::Full))?;
+        assert_eq!(
+            repo.config_snapshot().integer("core.deltaBaseCacheLimit"),
+            Some(128 * 1024 * 1024),
+            "reopening with full trust removes the cap"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reduced_trust_preserves_small_and_disabled_caches() -> TestResult {
+        let fixture = gix_testtools::scripted_fixture_read_only("make_basic_repo.sh")?;
+        let options = || gix::open::Options::isolated().with_enforced_trust(gix::sec::Trust::Reduced);
+        let repo = options().open(&fixture)?;
+        let config = repo.config_snapshot();
+        assert_eq!(
+            config.integer("core.deltaBaseCacheLimit"),
+            None,
+            "keep the default pack cache selected"
+        );
+        assert_eq!(
+            config.integer("gitoxide.objects.cacheLimit"),
+            None,
+            "don't enable an object cache by default"
+        );
+        assert_eq!(repo.objects.has_pack_cache(), cfg!(feature = "max-performance"));
+        assert!(!repo.objects.has_object_cache(), "the object cache defaults to off");
+
+        let repo = options()
+            .config_overrides([
+                Core::DELTA_BASE_CACHE_LIMIT.validated_assignment("0".into())?,
+                gitoxide::Core::DEFAULT_PACK_CACHE_MEMORY_LIMIT.validated_assignment("1m".into())?,
+                gitoxide::Objects::CACHE_LIMIT.validated_assignment("2m".into())?,
+            ])
+            .open(&fixture)?;
+        let config = repo.config_snapshot();
+        assert_eq!(
+            config.integer("core.deltaBaseCacheLimit"),
+            Some(0),
+            "an explicit zero still disables the pack cache"
+        );
+        assert_eq!(
+            config.integer("gitoxide.core.defaultPackCacheMemoryLimit"),
+            Some(1024 * 1024),
+            "keep a lower pack cache budget"
+        );
+        assert_eq!(
+            config.integer("gitoxide.objects.cacheLimit"),
+            Some(2 * 1024 * 1024),
+            "keep a lower object cache budget"
+        );
+        assert!(
+            !repo.objects.has_pack_cache(),
+            "the delta cache setting takes precedence over the default pack cache limit"
         );
         Ok(())
     }
@@ -976,124 +1862,150 @@ mod object_caches {
     }
 }
 
-mod pack_alloc_limit_bytes {
-    use gix_odb::HeaderExt;
-    use gix_odb::find::Header;
-    use gix_sec::Trust;
-    use gix_testtools::TestResult;
+mod object_refresh {
+    use std::time::Duration;
+
+    use gix_odb::store::RefreshMode;
 
     use crate::util::repo_opts;
 
     #[test]
-    fn limits_packed_object_allocations() -> TestResult {
-        let repo = repo_opts("make_packed_and_loose.sh", crate::util::restricted())?.to_thread_local();
-        let packed_only_id = repo
-            .objects
-            .iter()?
-            .find_map(|id| {
-                let id = id.ok()?;
-                matches!(repo.objects.header(id).ok()?, Header::Packed(_)).then_some(id)
-            })
-            .expect("fixture contains packed-only objects");
-        assert!(
-            repo.find_object(packed_only_id).is_ok(),
-            "without a configured allocation limit packed objects are readable"
-        );
+    fn cloning_preserves_runtime_refresh_overrides() -> gix_testtools::TestResult {
+        let mut repo = repo_opts("make_packed_and_loose.sh", gix::open::Options::isolated())?.to_thread_local();
+        for mode in [
+            RefreshMode::AfterAllIndicesLoaded,
+            RefreshMode::Never,
+            RefreshMode::AfterDuration(Duration::from_secs(60)),
+        ] {
+            repo.objects.refresh = mode;
+            assert_eq!(
+                repo.clone().objects.refresh_mode(),
+                mode,
+                "cloning preserves the handle's runtime override instead of restoring cached configuration"
+            );
+        }
+        Ok(())
+    }
 
-        let limited = repo_opts(
-            "make_packed_and_loose.sh",
-            gix::open::Options::isolated().config_overrides(["gitoxide.objects.allocLimit=1"]),
-        )?
-        .to_thread_local();
-        assert!(
-            limited.find_object(packed_only_id).is_err(),
-            "a tiny allocation limit rejects packed object reads"
+    #[test]
+    fn unrelated_config_edits_preserve_runtime_refresh_overrides() -> gix_testtools::TestResult {
+        let mut repo = repo_opts("make_packed_and_loose.sh", gix::open::Options::isolated())?.to_thread_local();
+        repo.objects.refresh_never();
+        {
+            let mut config = repo.config_snapshot_mut();
+            config.set_raw_value("user.name", "temporary")?;
+            let mut committed = config.commit_auto_rollback()?;
+            assert_eq!(
+                committed
+                    .repo
+                    .as_deref_mut()
+                    .expect("auto-rollback retains its repository")
+                    .objects
+                    .refresh_mode(),
+                RefreshMode::Never,
+                "applying an unrelated edit keeps the runtime refresh override"
+            );
+            committed.rollback()?;
+        }
+        {
+            let mut config = repo.config_snapshot_mut();
+            config.set_raw_value("gitoxide.objects.cacheLimit", "1m")?;
+            let mut committed = config.commit_auto_rollback()?;
+            assert_eq!(
+                committed
+                    .repo
+                    .as_deref_mut()
+                    .expect("auto-rollback retains its repository")
+                    .objects
+                    .refresh_mode(),
+                RefreshMode::Never,
+                "a cache-limit-only edit keeps the runtime refresh override"
+            );
+            committed.rollback()?;
+        }
+        assert_eq!(
+            repo.objects.refresh_mode(),
+            RefreshMode::Never,
+            "rolling back an unchanged refreshAfter value also keeps the runtime override"
         );
         Ok(())
     }
 
     #[test]
-    fn limits_loose_object_allocations() -> TestResult {
-        let repo = repo_opts("make_packed_and_loose.sh", crate::util::restricted())?.to_thread_local();
-        let loose_only_blob_id = repo
-            .objects
-            .iter()?
-            .find_map(|id| {
-                let id = id.ok()?;
-                match repo.objects.header(id).ok()? {
-                    Header::Loose {
-                        kind: gix_object::Kind::Blob,
-                        size,
-                    } if size > 1 => Some(id),
-                    _ => None,
-                }
-            })
-            .expect("fixture contains loose-only blobs");
-        assert!(
-            repo.find_object(loose_only_blob_id).is_ok(),
-            "without a configured allocation limit loose objects are readable"
+    fn defaults_to_a_configurable_freshness_window() -> crate::Result {
+        let mut default = repo_opts("make_packed_and_loose.sh", crate::util::restricted())?.to_thread_local();
+        assert_eq!(
+            default.objects.refresh_mode(),
+            RefreshMode::AfterDuration(Duration::from_secs(1)),
+            "gix avoids repeated miss-triggered filesystem scans by default"
+        );
+        {
+            let mut config = default.config_snapshot_mut();
+            config.set_raw_value("gitoxide.objects.refreshAfter", "50")?;
+            config.commit()?;
+        }
+        assert_eq!(
+            default.objects.refresh_mode(),
+            RefreshMode::AfterDuration(Duration::from_millis(50)),
+            "committing configuration updates the active object handle"
         );
 
-        let limited = repo_opts(
+        let mut configured = repo_opts(
             "make_packed_and_loose.sh",
-            gix::open::Options::isolated().config_overrides(["gitoxide.objects.allocLimit=1"]),
+            gix::open::Options::isolated().config_overrides(["gitoxide.objects.refreshAfter=250"]),
         )?
         .to_thread_local();
-        assert!(
-            matches!(
-                limited.find_header(loose_only_blob_id)?,
-                Header::Loose {
-                    kind: gix_object::Kind::Blob,
-                    size,
-                } if size > 1
-            ),
-            "loose headers can always be found, independently of the allocation limit"
-        );
-        assert!(
-            limited.find_object(loose_only_blob_id).is_err(),
-            "a tiny allocation limit rejects loose object reads"
+        assert_eq!(
+            configured.objects.refresh_mode(),
+            RefreshMode::AfterDuration(Duration::from_millis(250)),
+            "gitoxide.objects.refreshAfter configures the freshness window"
         );
         Ok(())
     }
 
+    #[cfg(feature = "max-performance")]
     #[test]
-    fn reduced_trust_sets_a_default_limit_unless_disabled() -> TestResult {
-        let base = repo_opts("make_packed_and_loose.sh", crate::util::restricted())?.to_thread_local();
-        let packed_only_id = base
-            .objects
-            .iter()?
-            .map(std::result::Result::unwrap)
-            .next()
-            .expect("fixture contains packed-only objects");
-        assert!(
-            base.find_object(packed_only_id).is_ok(),
-            "trusted repositories keep reading packed objects without an implicit limit"
-        );
-
-        let reduced = repo_opts(
-            "make_packed_and_loose.sh",
-            crate::util::restricted()
-                .with(Trust::Reduced)
-                .config_overrides(["gitoxide.objects.allocLimitIfReducedTrust=1"]),
+    fn rejected_refresh_configuration_preserves_object_cache_settings() -> gix_testtools::TestResult {
+        let mut repo = repo_opts(
+            "make_basic_repo.sh",
+            gix::open::Options::isolated()
+                .strict_config(true)
+                .config_overrides(["gitoxide.objects.cacheLimit=0", "gitoxide.objects.refreshAfter=1000"]),
         )?
         .to_thread_local();
-        assert!(
-            reduced.find_object(packed_only_id).is_err(),
-            "reduced trust applies the configured fallback allocation limit if none was configured"
+        assert!(!repo.objects.has_object_cache(), "the initial object cache is disabled");
+        {
+            let mut config = repo.config_snapshot_mut();
+            config.set_raw_value("gitoxide.objects.cacheLimit", "1024")?;
+            config.set_raw_value("gitoxide.objects.refreshAfter", "invalid")?;
+            config
+                .commit()
+                .expect_err("strict configuration rejects a malformed refresh duration");
+        }
+        assert_eq!(
+            repo.config_snapshot().integer("gitoxide.objects.cacheLimit"),
+            Some(0),
+            "a rejected snapshot preserves the original configuration"
         );
-
-        let reduced_without_fallback = repo_opts(
-            "make_packed_and_loose.sh",
-            crate::util::restricted()
-                .with(Trust::Reduced)
-                .config_overrides(["gitoxide.objects.allocLimitIfReducedTrust=0"]),
-        )?
-        .to_thread_local();
         assert!(
-            reduced_without_fallback.find_object(packed_only_id).is_ok(),
-            "the reduced-trust fallback can be disabled explicitly"
+            !repo.clone().objects.has_object_cache(),
+            "cloning after a rejected snapshot also preserves the cached settings"
         );
-
+        {
+            let mut config = repo.config_snapshot_mut();
+            config.set_raw_value("gitoxide.objects.cacheLimit", "1024")?;
+            config.set_raw_value("gitoxide.objects.refreshAfter", "50")?;
+            config.commit()?;
+        }
+        assert!(
+            repo.objects.has_object_cache(),
+            "retrying the same cache limit with a valid refresh duration enables the live cache"
+        );
+        assert_eq!(
+            repo.objects.refresh_mode(),
+            RefreshMode::AfterDuration(Duration::from_millis(50)),
+            "the accepted snapshot updates the live refresh policy too"
+        );
         Ok(())
     }
 }
@@ -1103,9 +2015,8 @@ mod worktree {
 
     #[test]
     fn with_worktree_configs() -> gix_testtools::TestResult {
-        let manifest_dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
         let fixture_dir = gix_testtools::scripted_fixture_read_only("make_worktree_repo_with_configs.sh")?;
-        let worktree_base = manifest_dir.join(&fixture_dir).join("repo/.git/worktrees");
+        let worktree_base = fixture_dir.join("repo/.git/worktrees");
 
         {
             let base = open(fixture_dir.join("repo"))?;
@@ -1142,7 +2053,7 @@ mod worktree {
             let wt1_config = wt1.config_snapshot();
             assert_eq!(
                 wt1.workdir(),
-                Some(manifest_dir.join(&fixture_dir).join("wt-1").as_path()),
+                Some(fixture_dir.join("wt-1").as_path()),
                 "a linked worktree in its own location"
             );
             assert_eq!(
@@ -1172,7 +2083,7 @@ mod worktree {
             let wt2_config = wt2.config_snapshot();
             assert_eq!(
                 wt2.workdir(),
-                Some(manifest_dir.join(&fixture_dir).join("wt-2").as_path()),
+                Some(fixture_dir.join("wt-2").as_path()),
                 "another linked worktree as sibling to wt-1"
             );
             assert_eq!(wt2.git_dir(), worktree_base.join("wt-2"));

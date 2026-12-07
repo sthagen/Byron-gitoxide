@@ -17,9 +17,6 @@ pub struct Options {
     pub thread_limit: Option<usize>,
     /// The kinds of safety checks to perform.
     pub check: crate::index::traverse::SafetyCheck,
-    /// If `Some`, rejects individual allocations above the given number of bytes while resolving decoded object and
-    /// delta result buffers. `Some(0)` rejects all non-empty allocations.
-    pub alloc_limit_bytes: Option<usize>,
 }
 
 /// The progress ids used in [`index::File::traverse_with_index()`].
@@ -68,18 +65,15 @@ where
         pack: &crate::data::File<D>,
         mut processor: Processor,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
-        Options {
-            check,
-            thread_limit,
-            alloc_limit_bytes,
-        }: Options,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
+        Options { check, thread_limit }: Options,
     ) -> Result<Outcome>
     where
         Processor:
             FnMut(gix_object::Kind, &[u8], &index::Entry, &dyn gix_utils::progress::Progress) -> Result + Send + Clone,
         D: crate::FileData + Send + Sync,
     {
+        let stop_traversal = &AtomicBool::new(false);
         let (verify_result, traversal_result) = parallel::join(
             {
                 let mut pack_progress = progress.add_child_with_id(
@@ -94,28 +88,31 @@ where
                     let res =
                         self.possibly_verify(pack, check, &mut pack_progress, &mut index_progress, should_interrupt);
                     if res.is_err() {
-                        should_interrupt.store(true, Ordering::SeqCst);
+                        stop_traversal.store(true, Ordering::Relaxed);
                     }
                     res
                 }
             },
             || -> Result<_> {
+                let should_interrupt = &|| stop_traversal.load(Ordering::Relaxed) || should_interrupt();
                 let sorted_entries = index_entries_sorted_by_offset_ascending(
                     self,
                     &mut progress.add_child_with_id(
                         "collecting sorted index".into(),
                         ProgressId::CollectSortedIndexEntries.into(),
                     ),
-                ); /* Pack Traverse Collect sorted Entries */
+                )?; /* Pack Traverse Collect sorted Entries */
                 let tree = crate::cache::delta::Tree::from_offsets_in_pack(
                     pack.path(),
                     sorted_entries.into_iter().map(Entry::from),
                     &|e| e.index_entry.pack_offset,
-                    &|id| Ok(self.lookup(id).map(|idx| self.pack_offset_at_index(idx))),
+                    &|id| self.lookup(id).map(|idx| self.pack_offset_at_index(idx)).transpose(),
                     &mut progress.add_child_with_id("indexing".into(), ProgressId::TreeFromOffsetsObjects.into()),
                     should_interrupt,
                     self.object_hash,
-                )?;
+                )?
+                .with_decode_limits(pack.decode_limits())
+                .with_exact_entry_ranges();
                 let mut outcome = digest_statistics(tree.traverse(
                     |slice, pack| pack.entry_slice(slice),
                     pack,
@@ -161,7 +158,6 @@ where
                         thread_limit,
                         should_interrupt,
                         object_hash: self.object_hash,
-                        alloc_limit_bytes,
                     },
                 )?);
                 outcome.pack_size = pack.data_len() as u64;
@@ -222,10 +218,12 @@ fn digest_statistics(traverse::Outcome { roots, children }: traverse::Outcome<En
     }
 
     let num_nodes = roots.len() + children.len();
-    average.decompressed_size /= num_nodes as u64;
-    average.compressed_size /= num_nodes;
-    average.object_size /= num_nodes as u64;
-    average.num_deltas /= num_nodes as u32;
+    if num_nodes != 0 {
+        average.decompressed_size /= num_nodes as u64;
+        average.compressed_size /= num_nodes;
+        average.object_size /= num_nodes as u64;
+        average.num_deltas /= num_nodes as u32;
+    }
 
     res
 }

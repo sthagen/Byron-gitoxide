@@ -7,9 +7,43 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Borrowed paths needed to prepare a linked worktree and optionally inherit sparse-checkout patterns.
+#[derive(Clone, Copy, Debug)]
+pub struct Context<'a> {
+    /// Existing shared Git directory, such as `/repo/.git` or `/repo.git`.
+    pub common_dir: &'a Path,
+
+    /// Source worktree's private Git directory when sparse checkout is enabled.
+    ///
+    /// Its `info/sparse-checkout` file is copied verbatim if present, including an empty file. Use `None`
+    /// to disable pattern inheritance. Patterns are never read from `common_dir` instead of this path.
+    pub git_dir: Option<&'a Path>,
+}
+
+impl<'a> Context<'a> {
+    /// Create a context using `common_dir` without inheriting sparse-checkout patterns.
+    pub fn new(common_dir: &'a Path) -> Self {
+        Self {
+            common_dir,
+            git_dir: None,
+        }
+    }
+}
+
 /// Options for linking a new worktree to its shared Git directory.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Options {
+    /// The parsed `core.sharedRepository` policy for repository metadata.
+    ///
+    /// This applies to the common `worktrees` directory and, matching Git's preparation of `<destination>/.git`,
+    /// to the destination and any parent directories created by [`prepare()`]. Existing directories and the
+    /// new private Git directory retain their normal filesystem permissions.
+    ///
+    /// Copied sparse-checkout metadata also uses this policy. Unlike Git, the linking files `.git`, `gitdir`,
+    /// `commondir`, and `locked` receive these permissions as well.
+    /// This option does not configure permissions for subsequently checked-out files or subdirectories.
+    /// Defaults to [`gix_fs::SharedPermissions::Umask`].
+    pub shared_repository_permissions: gix_fs::SharedPermissions,
     /// Write relative paths into the `.git` and `gitdir` files, falling back to absolute paths across filesystem roots.
     ///
     /// This does not affect the paths passed to [`prepare()`], which may be absolute or relative regardless of
@@ -106,19 +140,27 @@ impl Drop for PreparedWorktree {
 
 /// Reserve and initialize the administrative files for a linked worktree at `destination_dir`.
 ///
-/// `common_dir` must be an existing shared Git directory, such as `./repo/.git` for a non-bare repository
-/// or `./repo.git` for a bare repository. `destination` must be absent or an empty directory. Its final
+/// `context.common_dir` must be an existing shared Git directory, such as `./repo/.git` for a non-bare repository
+/// or `./repo.git` for a bare repository. `destination_dir` must be absent or an empty directory. Its final
 /// path component must not be a symbolic link, but parent components may be symbolic links and are resolved
 /// before creating the administrative files. The private Git directory is named after the sanitized destination
 /// basename, with a numeric suffix added when needed.
 ///
+/// After initializing the registration and link files, copy `info/sparse-checkout` verbatim from `context.git_dir`
+/// into the new private Git directory if a source is provided and the file exists. Missing files are skipped;
+/// empty files are copied as well. Other read or write errors roll back the prepared worktree, leaving a caller-owned
+/// empty destination in place. This does not create an index or interpret patterns; matching happens during checkout.
+///
 /// Paths in the returned [`PreparedWorktree`] are absolute regardless of the link format selected by `options`.
 pub fn prepare(
-    common_dir: impl AsRef<Path>,
     destination_dir: impl AsRef<Path>,
-    Options { relative_paths }: Options,
+    context: Context<'_>,
+    Options {
+        relative_paths,
+        shared_repository_permissions,
+    }: Options,
 ) -> io::Result<PreparedWorktree> {
-    let common_dir = common_dir.as_ref();
+    let common_dir = context.common_dir;
     ensure_directory(common_dir, "common Git directory")?;
     let work_dir = destination_dir.as_ref();
     let empty_destination_exists = validate_destination(work_dir)?;
@@ -126,7 +168,7 @@ pub fn prepare(
     let work_dir = gix_path::realpath(work_dir).map_err(io::Error::other)?;
 
     let worktrees_dir = common_dir.join("worktrees");
-    fs::create_dir_all(&worktrees_dir)?;
+    gix_fs::dir::create::all(&worktrees_dir, Default::default(), shared_repository_permissions)?;
     ensure_directory(&worktrees_dir, "worktrees directory")?;
 
     let basename = work_dir.file_name().ok_or_else(|| {
@@ -151,12 +193,17 @@ pub fn prepare(
 
     if !empty_destination_exists {
         if let Some(parent) = prepared.work_dir.parent() {
-            fs::create_dir_all(parent)?;
+            let retries = gix_fs::dir::create::Retries {
+                on_create_directory_failure: parent.components().count(),
+                ..Default::default()
+            };
+            gix_fs::dir::create::all(parent, retries, shared_repository_permissions)?;
         }
         match fs::create_dir(&prepared.work_dir) {
             Ok(()) => prepared.work_dir_cleanup = Some(WorkDirCleanup::RemoveDirectory),
             Err(err) => return Err(err),
         }
+        gix_fs::set_shared_repository_permissions(&prepared.work_dir, shared_repository_permissions)?;
     }
 
     fs::write(prepared.git_dir.join("locked"), b"initializing\n")?;
@@ -176,6 +223,24 @@ pub fn prepare(
         b"gitdir: ",
         &link_path(&prepared.git_dir, &prepared.work_dir, relative_paths),
     )?;
+    for path in [
+        prepared.work_dir.join(".git"),
+        prepared.git_dir.join("gitdir"),
+        prepared.git_dir.join("commondir"),
+        prepared.git_dir.join("locked"),
+    ] {
+        gix_fs::set_shared_repository_permissions(&path, shared_repository_permissions)?;
+    }
+
+    if let Some(git_dir) = context.git_dir
+        && let Some(patterns) = crate::sparse::read_patterns(git_dir)?
+    {
+        let info_dir = prepared.git_dir.join("info");
+        gix_fs::dir::create::all(&info_dir, Default::default(), shared_repository_permissions)?;
+        let patterns_path = info_dir.join("sparse-checkout");
+        fs::write(&patterns_path, patterns)?;
+        gix_fs::set_shared_repository_permissions(&patterns_path, shared_repository_permissions)?;
+    }
 
     Ok(prepared)
 }
@@ -185,11 +250,7 @@ pub fn prepare(
 /// relative to `base`; otherwise return `target` unchanged, including across Windows drives or UNC shares.
 /// This only manipulates path components and does not access the filesystem or resolve symbolic links.
 fn link_path(target: &Path, base: &Path, relative: bool) -> PathBuf {
-    if relative
-        && let Some(root) = base.ancestors().last()
-        && let Ok(target) = target.strip_prefix(root)
-        && let Ok(base) = base.strip_prefix(root)
-    {
+    if relative {
         gix_path::relativize_with_prefix(target, base).into_owned()
     } else {
         target.to_owned()

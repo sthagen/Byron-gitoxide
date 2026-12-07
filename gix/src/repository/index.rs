@@ -12,6 +12,7 @@ impl crate::Repository {
     /// Open a new copy of the index file and decode it entirely.
     ///
     /// It will use the `index.threads` configuration key to learn how many threads to use.
+    /// Checksum verification can be disabled with `index.skipHash` from a trusted configuration section.
     /// Note that it may fail if there is no index.
     ///
     /// # Examples
@@ -26,6 +27,11 @@ impl crate::Repository {
     /// # Ok(()) }
     /// ```
     pub fn open_index(&self) -> Result<gix_index::File> {
+        let (skip_hash, options) = self.index_options()?;
+        gix_index::File::at(self.index_path(), self.object_hash(), skip_hash, options)
+    }
+
+    fn index_options(&self) -> Result<(bool, gix_index::decode::Options)> {
         let thread_limit = self
             .config
             .resolved
@@ -34,23 +40,22 @@ impl crate::Repository {
             .transpose()
             .with_lenient_default(self.config.lenient_config)?;
         let skip_hash = crate::config::tree::Index::SKIP_HASH
-            .enrich_error(self.config.resolved.boolean(Index::SKIP_HASH))
+            .enrich_error(
+                self.config
+                    .resolved
+                    .boolean_filter(Index::SKIP_HASH, &mut self.filter_config_section()),
+            )
             .with_lenient_default(self.config.lenient_config)?
             .unwrap_or_default();
 
-        let index = gix_index::File::at(
-            self.index_path(),
-            self.object_hash(),
+        Ok((
             skip_hash,
             gix_index::decode::Options {
                 thread_limit,
                 min_extension_block_in_bytes_for_threading: 0,
                 expected_checksum: None,
-                alloc_limit_bytes: self.config.alloc_limit_bytes,
             },
-        )?;
-
-        Ok(index)
+        ))
     }
 
     /// Return a shared worktree index which is updated automatically if the in-memory snapshot has become stale as the underlying file
@@ -112,23 +117,11 @@ impl crate::Repository {
     ///
     /// The index file is shared across all clones of this repository.
     pub fn try_index(&self) -> Result<Option<worktree::Index>> {
-        self.index.recent_snapshot(
-            || self.index_path().metadata().and_then(|m| m.modified()).ok(),
-            || {
-                self.open_index().map(Some).or_else(|err| {
-                    if err
-                        .downcast_any_ref::<gix_index::file::init::OpenError>()
-                        .is_some_and(|err| {
-                            err.path == self.index_path() && err.source.kind() == std::io::ErrorKind::NotFound
-                        })
-                    {
-                        Ok(None)
-                    } else {
-                        Err(err)
-                    }
-                })
-            },
-        )
+        let path = self.index_path();
+        self.index.recent_snapshot(&path, gix_fs::Symlinks::Follow, |file| {
+            let (skip_hash, options) = self.index_options()?;
+            gix_index::File::from_file(file, path.clone(), self.object_hash(), skip_hash, options).map(Some)
+        })
     }
 
     /// Open the persisted worktree index or generate it from the current `HEAD^{tree}` to live in-memory only.

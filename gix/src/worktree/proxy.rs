@@ -5,6 +5,7 @@ use gix_error::{ResultExt, bail};
 use crate::{
     Repository, Result, ThreadSafeRepository,
     bstr::{BStr, BString, ByteSlice},
+    open::{RelatedRepositoryKind, related_repository_skipped},
     worktree::Proxy,
 };
 
@@ -74,12 +75,36 @@ impl Proxy<'_> {
 
     /// Provide a reason for the locking of this worktree, if it is locked at all.
     ///
-    /// Note that we squelch errors in case the file cannot be read in which case the
-    /// reason is an empty string.
-    pub fn lock_reason(&self) -> Option<BString> {
-        std::fs::read(self.git_dir.join("locked"))
-            .ok()
-            .map(|contents| contents.trim().into())
+    /// Git whitespace (space, tab, CR, and LF) is trimmed from both ends of the reason.
+    /// Returns `Ok(None)` if there is no lock file, or an error if the lock cannot be inspected or read.
+    /// An existing lock with an empty reason returns `Ok(Some(BString::default()))`.
+    pub fn lock_reason(&self) -> Result<Option<BString>> {
+        let path = self.git_dir.join("locked");
+        // Inspect the entry itself so a dangling symlink is a read error rather than an absent lock.
+        let contents = match std::fs::symlink_metadata(&path) {
+            Ok(_) => std::fs::read(&path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => Err(err),
+        }
+        .or_raise(|| crate::error::message!("Could not read the worktree lock at \"{}\"", path.display()))?;
+        Ok(Some(
+            contents
+                .trim_with(|c| c.is_ascii() && gix_utils::git_is_space(c as u8))
+                .into(),
+        ))
+    }
+
+    /// Set or clear this linked worktree's lock, even when its checkout is inaccessible.
+    ///
+    /// `Some(reason)` creates or replaces the reason, including an empty reason. `None` unlocks,
+    /// succeeding even if already unlocked. Reasons use Git's newline-terminated encoding and are
+    /// trimmed when read through [`Self::lock_reason()`]. The private Git directory must already exist
+    /// when locking. Callers must serialize concurrent changes to the lock and its reason.
+    /// See [`gix_worktree::set_lock()`] for filesystem details.
+    #[cfg(feature = "worktree-mutation")]
+    pub fn set_lock(&self, reason: Option<&BStr>) -> Result<()> {
+        gix_worktree::set_lock(&self.git_dir, reason)
+            .or_raise(|| crate::error::message!("Could not update the worktree lock in \"{}\"", self.git_dir.display()))
     }
 
     /// Transform this proxy into a [`Repository`] while ignoring issues reading `base()` and ignoring that it might not exist.
@@ -91,9 +116,7 @@ impl Proxy<'_> {
     /// The returned repository has absolute paths.
     pub fn into_repo_with_possibly_inaccessible_worktree(self) -> Result<Repository> {
         let base = self.base().ok();
-        let options = self.parent.options.clone().without_repository_environment_overrides();
-        let common_dir = self.parent.current_dir().join(self.parent.common_dir());
-        ThreadSafeRepository::open_from_paths(self.git_dir, base, options, Some(common_dir)).map(Into::into)
+        self.open(base)
     }
 
     /// Like `into_repo_with_possibly_inaccessible_worktree()` but will fail if the `base()` cannot be read or
@@ -105,8 +128,31 @@ impl Proxy<'_> {
         if !base.is_dir() {
             bail!("Worktree at \"{}\" is inaccessible", base.display());
         }
-        let options = self.parent.options.clone().without_repository_environment_overrides();
-        let common_dir = self.parent.current_dir().join(self.parent.common_dir());
-        ThreadSafeRepository::open_from_paths(self.git_dir, base.into(), options, Some(common_dir)).map(Into::into)
+        self.open(Some(base))
+    }
+
+    fn open(self, base: Option<PathBuf>) -> Result<Repository> {
+        let cwd = self.parent.current_dir();
+        let common_dir = cwd.join(self.parent.common_dir());
+        let mut options = self.parent.options.clone_for_linked_worktree();
+        if options.git_dir_trust.is_none() {
+            // The proxy opens its parent's common directory even if the private `commondir` file points elsewhere.
+            options = options.with_trust(gix_discover::repository::trust(
+                &self.git_dir,
+                base.as_deref(),
+                cwd,
+                (&common_dir, None),
+            )?);
+        }
+        let options = options
+            .configure_related_open(
+                self.parent,
+                RelatedRepositoryKind::LinkedWorktree,
+                &self.git_dir,
+                base.as_deref(),
+            )?
+            .continue_value()
+            .ok_or_else(|| related_repository_skipped(&self.git_dir))?;
+        ThreadSafeRepository::open_from_paths(self.git_dir, base, options, Some(common_dir)).map(Into::into)
     }
 }

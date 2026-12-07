@@ -1,3 +1,5 @@
+use std::{ops::ControlFlow, path::Path};
+
 use bstr::ByteSlice;
 use gix_diff::{blob::pipeline::WorktreeRoots, rewrites::CopySource};
 use gix_status::{
@@ -10,65 +12,95 @@ use pretty_assertions::assert_eq;
 use crate::fixture_path;
 
 #[test]
+fn gitlink_type_changes_are_not_also_untracked() -> gix_testtools::TestResult {
+    for (name, worktree_mode) in [
+        ("type-change", gix_index::entry::Mode::FILE),
+        ("type-change-unconfigured-file", gix_index::entry::Mode::FILE),
+        ("type-change-unconfigured-symlink", gix_index::entry::Mode::SYMLINK),
+    ] {
+        let git_dir = fixture_path("status_submodule").join(name).join(".git");
+        if worktree_mode == gix_index::entry::Mode::SYMLINK && git_dir.join("symlinks-unavailable").is_file() {
+            continue;
+        }
+        if worktree_mode == gix_index::entry::Mode::FILE {
+            assert_eq!(
+                std::fs::read_to_string(git_dir.join("status.baseline"))?,
+                " T m1\n",
+                "Git reports only a type change for {name}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(git_dir.join("untracked.baseline"))?,
+            "",
+            "Git does not list the replaced gitlink as untracked for {name}"
+        );
+        fixture_filtered_detailed(
+            "status_submodule.sh",
+            name,
+            &[],
+            &[Expectation::Modification {
+                rela_path: "m1",
+                status: Change::Type { worktree_mode }.into(),
+            }],
+            None,
+            Some(Default::default()),
+            Fixture::ReadOnly,
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn changed_and_untracked_and_renamed() {
     let expectations_with_dirwalk = [
-        // Not always will we match the right source to destinations, there is ambiguity.
+        // A deleted source can supply copies; its last destination is the rename.
         Expectation::Rewrite {
             source_rela_path: "dir/content",
             dest_rela_path: "content-copy",
             dest_dirwalk_status: gix_dir::entry::Status::Untracked,
-            diff: None,
-            copy: false,
+            similarity: None,
+            copy: true,
         },
-        Expectation::DirwalkEntry {
-            rela_path: "content-copy-with-rewrite",
-            status: gix_dir::entry::Status::Untracked,
-            disk_kind: Some(gix_dir::entry::Kind::File),
+        Expectation::Rewrite {
+            source_rela_path: "dir/content",
+            dest_rela_path: "content-copy-with-rewrite",
+            dest_dirwalk_status: gix_dir::entry::Status::Untracked,
+            similarity: gix_diff::rewrites::Similarity::from_score(40_000),
+            copy: true,
         },
         Expectation::Rewrite {
             source_rela_path: "dir/content2",
             dest_rela_path: "content-with-rewrite",
             dest_dirwalk_status: gix_dir::entry::Status::Untracked,
-            diff: Some(gix_diff::blob::DiffLineStats {
-                removals: 0,
-                insertions: 1,
-                before: 1,
-                after: 2,
-                similarity: 0.72,
-            }),
+            similarity: gix_diff::rewrites::Similarity::from_score(43_200),
             copy: false,
         },
         Expectation::Rewrite {
             source_rela_path: "empty",
             dest_rela_path: "dir/untracked",
             dest_dirwalk_status: gix_dir::entry::Status::Untracked,
-            diff: None,
+            similarity: None,
             copy: true,
         },
-        // This is just detected as untracked, related to how the rename-tracker matches pairs
-        Expectation::DirwalkEntry {
-            rela_path: "plainly-renamed-content",
-            status: gix_dir::entry::Status::Untracked,
-            disk_kind: Some(gix_dir::entry::Kind::File),
+        Expectation::Rewrite {
+            source_rela_path: "dir/content",
+            dest_rela_path: "plainly-renamed-content",
+            dest_dirwalk_status: gix_dir::entry::Status::Untracked,
+            similarity: None,
+            copy: false,
         },
         Expectation::Rewrite {
             source_rela_path: "executable",
             dest_rela_path: "rewritten-executable",
             dest_dirwalk_status: gix_dir::entry::Status::Untracked,
-            diff: Some(gix_diff::blob::DiffLineStats {
-                removals: 0,
-                insertions: 1,
-                before: 1,
-                after: 2,
-                similarity: 0.53333336,
-            }),
+            similarity: gix_diff::rewrites::Similarity::from_score(32_000),
             copy: false,
         },
         Expectation::Rewrite {
             source_rela_path: "empty",
             dest_rela_path: "untracked",
             dest_dirwalk_status: gix_dir::entry::Status::Untracked,
-            diff: None,
+            similarity: None,
             copy: true,
         },
     ];
@@ -94,7 +126,7 @@ fn changed_and_untracked_and_renamed() {
         out.rewrites,
         Some(gix_diff::rewrites::Outcome {
             options: rewrites,
-            num_similarity_checks: 11,
+            num_similarity_checks: 12,
             num_similarity_checks_skipped_for_rename_tracking_due_to_limit: 0,
             num_similarity_checks_skipped_for_copy_tracking_due_to_limit: 0,
         })
@@ -195,6 +227,7 @@ fn changed_and_untracked() {
         dirwalk,
         gix_dir::walk::Outcome {
             read_dir_calls: 3,
+            read_dir_errors: 0,
             returned_entries: 2,
             seen_entries: 8,
         }
@@ -217,6 +250,136 @@ fn changed_and_untracked() {
         gix_diff::rewrites::Outcome::default(),
         "there actually is no candidates pairs as there are no deletions"
     );
+}
+
+#[test]
+fn cancelled_rewrite_scan_retains_tracked_file_failure() -> gix_testtools::TestResult {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use gix_error::{bail, message};
+    use gix_status::index_as_worktree::traits::{CompareBlobs, ReadData};
+
+    #[derive(Clone)]
+    struct CancelAndFail<'a> {
+        interrupt: &'a AtomicBool,
+        panics: bool,
+    }
+
+    impl CompareBlobs for CancelAndFail<'_> {
+        type Output = ();
+
+        fn compare_blobs<'a, 'b>(
+            &mut self,
+            _: &gix_index::Entry,
+            _: u64,
+            _: impl ReadData<'a>,
+            _: &mut Vec<u8>,
+        ) -> gix_error::Result<Option<()>> {
+            self.interrupt.store(true, Ordering::Relaxed);
+            if self.panics {
+                panic!("tracked file comparison panicked");
+            }
+            bail!(message("tracked file comparison failed"));
+        }
+    }
+
+    for (panics, expected) in [
+        (false, "tracked file comparison failed"),
+        (
+            true,
+            "Tracked-file status worker panicked: tracked file comparison panicked",
+        ),
+    ] {
+        let err = with_sorted_fixture(
+            "status_many.sh",
+            "changed-and-untracked",
+            &["executable"],
+            Some(Default::default()),
+            None,
+            Fixture::ReadOnly,
+            |index, worktree, objects, context, mut options| {
+                let interrupt = AtomicBool::new(false);
+                // Panic in the status worker itself rather than in one of its chunk workers.
+                options.tracked_file_modifications.thread_limit = Some(1);
+                index_as_worktree_with_renames(
+                    index,
+                    worktree,
+                    &mut Recorder::default(),
+                    CancelAndFail {
+                        interrupt: &interrupt,
+                        panics,
+                    },
+                    crate::index_as_worktree::SubmoduleStatusMock { dirty: false },
+                    objects,
+                    &mut gix_utils::progress::Discard,
+                    context,
+                    || interrupt.load(Ordering::Relaxed),
+                    options,
+                )
+            },
+        )
+        .expect_err("the tracked file comparison requested cancellation and failed");
+        assert!(err.is_cancelled(), "expected cancellation, got {err:?}");
+        assert!(
+            err.iter_errors().any(|cause| cause.to_string() == expected),
+            "cancellation retains the tracked file worker failure: {err:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn visitor_can_stop_streamed_and_sorted_emission() {
+    struct StopAfterFirst(usize);
+
+    impl<'index> index_as_worktree_with_renames::VisitEntry<'index> for StopAfterFirst {
+        type ContentChange = ();
+        type SubmoduleStatus = ();
+
+        fn visit_entry(&mut self, _: Entry<'index, (), ()>) -> ControlFlow<()> {
+            self.0 += 1;
+            ControlFlow::Break(())
+        }
+    }
+
+    for rewrites in [None, Some(Default::default())] {
+        for sorting in [None, Some(Sorting::ByPathCaseSensitive)] {
+            with_sorted_fixture(
+                "status_many.sh",
+                "changed-and-untracked",
+                &[],
+                rewrites,
+                Some(Default::default()),
+                Fixture::ReadOnly,
+                |index, worktree, objects, context, mut options| {
+                    let mut collector = StopAfterFirst(0);
+                    options.sorting = sorting;
+                    let result = index_as_worktree_with_renames(
+                        index,
+                        worktree,
+                        &mut collector,
+                        FastEq,
+                        crate::index_as_worktree::SubmoduleStatusMock { dirty: false },
+                        objects,
+                        &mut gix_utils::progress::Discard,
+                        context,
+                        || false,
+                        options,
+                    );
+                    assert_eq!(
+                        collector.0,
+                        1,
+                        "the visitor stops emission (sorting={sorting:?}, rewrites={})",
+                        rewrites.is_some()
+                    );
+                    assert!(
+                        result.expect_err("the collector requested shutdown").is_cancelled(),
+                        "stopping emission returns a cancellation error"
+                    );
+                },
+            );
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -242,10 +405,51 @@ fn unreadable_untracked() {
         dirwalk,
         gix_dir::walk::Outcome {
             read_dir_calls: 1,
+            read_dir_errors: 0,
             returned_entries: 1,
             seen_entries: 3,
         }
     );
+}
+
+#[test]
+fn untracked_file_removed_after_open() -> gix_testtools::TestResult {
+    untracked_file_changed_after_open("bash .git/change-untracked.sh remove")
+}
+
+#[test]
+fn untracked_file_replaced_after_open() -> gix_testtools::TestResult {
+    untracked_file_changed_after_open("bash .git/change-untracked.sh replace")
+}
+
+fn untracked_file_changed_after_open(process: &'static str) -> gix_testtools::TestResult {
+    if gix_testtools::run_in_isolated_process()? {
+        return Ok(());
+    }
+    let out = fixture_filtered_detailed(
+        "status_untracked_race.sh",
+        "",
+        &[],
+        &[Expectation::Rewrite {
+            source_rela_path: "source",
+            dest_rela_path: "renamed",
+            dest_dirwalk_status: gix_dir::entry::Status::Untracked,
+            similarity: None,
+            copy: false,
+        }],
+        Some(gix_diff::Rewrites {
+            percentage: None,
+            ..Default::default()
+        }),
+        Some(Default::default()),
+        Fixture::WritableWithFilterProcess(process),
+    );
+    assert_eq!(
+        out.rewrites.expect("rewrite tracking is enabled").num_similarity_checks,
+        0,
+        "the opened file's contents and length still identify an exact rename after its path changes"
+    );
+    Ok(())
 }
 
 enum Fixture {
@@ -253,6 +457,7 @@ enum Fixture {
     ReadOnlyNeedsArchive,
     #[cfg(unix)]
     WritableExecuted,
+    WritableWithFilterProcess(&'static str),
 }
 
 fn fixture_filtered_detailed(
@@ -264,15 +469,52 @@ fn fixture_filtered_detailed(
     dirwalk: Option<gix_dir::walk::Options>,
     fixture: Fixture,
 ) -> Outcome {
-    fn cleanup(mut out: Outcome) -> Outcome {
-        out.tracked_file_modification.worktree_bytes = 0;
-        out.tracked_file_modification.worktree_files_read = 0;
-        out.tracked_file_modification.entries_to_update = 0;
-        out.tracked_file_modification.racy_clean = 0;
-        out
-    }
+    with_sorted_fixture(
+        script,
+        subdir,
+        pathspecs,
+        rewrites,
+        dirwalk,
+        fixture,
+        |index, worktree, objects, context, options| {
+            let mut recorder = Recorder::default();
+            let mut outcome = index_as_worktree_with_renames(
+                index,
+                worktree,
+                &mut recorder,
+                FastEq,
+                crate::index_as_worktree::SubmoduleStatusMock { dirty: false },
+                objects,
+                &mut gix_utils::progress::Discard,
+                context,
+                || false,
+                options,
+            )
+            .expect("the sorted fixture scan succeeds");
 
-    let (worktree, _tmp) = match fixture {
+            let actual = records_to_expectations(&recorder.records);
+            assert_eq!(actual, expected);
+            assert_summary(&recorder.records, expected);
+            outcome.tracked_file_modification.worktree_bytes = 0;
+            outcome.tracked_file_modification.worktree_files_read = 0;
+            outcome.tracked_file_modification.entries_to_update = 0;
+            outcome.tracked_file_modification.racy_clean = 0;
+            outcome
+        },
+    )
+}
+
+fn with_sorted_fixture<T>(
+    script: &str,
+    subdir: &str,
+    pathspecs: &[&str],
+    rewrites: Option<gix_diff::Rewrites>,
+    dirwalk: Option<gix_dir::walk::Options>,
+    fixture: Fixture,
+    run: impl FnOnce(&gix_index::State, &Path, gix_odb::HandleArc, Context<'_>, Options<'_>) -> T,
+) -> T {
+    let mut filter_process = None;
+    let (worktree, tmp) = match fixture {
         Fixture::ReadOnly => {
             let dir = fixture_path(script).join(subdir);
             (dir, None::<gix_testtools::tempfile::TempDir>)
@@ -286,6 +528,12 @@ fn fixture_filtered_detailed(
         #[cfg(unix)]
         Fixture::WritableExecuted => {
             let tmp = crate::fixture_path_rw_slow(script);
+            let dir = tmp.path().join(subdir);
+            (dir, Some(tmp))
+        }
+        Fixture::WritableWithFilterProcess(process) => {
+            filter_process = Some(process);
+            let tmp = crate::scripted_fixture_writable(script).expect("script works");
             let dir = tmp.path().join(subdir);
             (dir, Some(tmp))
         }
@@ -309,7 +557,22 @@ fn fixture_filtered_detailed(
         &index,
         index.path_backing(),
     );
-    let capabilities = gix_fs::Capabilities::probe(&git_dir);
+    let capabilities = if tmp.is_some() {
+        gix_fs::Capabilities::probe(&git_dir)
+    } else {
+        gix_fs::Capabilities::default()
+    };
+    let mut filter = gix_filter::Pipeline::new(Default::default(), object_hash, Default::default());
+    if let Some(process) = filter_process {
+        filter.driver_state_mut().context.worktree_dir = Some(worktree.clone());
+        filter.options_mut().drivers.push(gix_filter::Driver {
+            name: "race".into(),
+            clean: None,
+            smudge: None,
+            process: Some(process.into()),
+            required: true,
+        });
+    }
     let resource_cache = gix_diff::blob::Platform::new(
         Default::default(),
         gix_diff::blob::Pipeline::new(
@@ -317,7 +580,7 @@ fn fixture_filtered_detailed(
                 old_root: None,
                 new_root: Some(worktree.to_owned()),
             },
-            gix_filter::Pipeline::new(Default::default(), gix_testtools::object_hash(), Default::default()),
+            filter,
             vec![],
             gix_diff::blob::pipeline::Options {
                 large_file_threshold_bytes: 0,
@@ -333,7 +596,6 @@ fn fixture_filtered_detailed(
     let context = Context {
         pathspec: search,
         resource_cache,
-        should_interrupt: &Default::default(),
         dirwalk: DirwalkContext {
             git_dir_realpath: &git_dir_real,
             current_dir: &cwd,
@@ -352,25 +614,13 @@ fn fixture_filtered_detailed(
         rewrites,
     };
 
-    let mut recorder = Recorder::default();
-    let objects = crate::odb_at(&git_dir, object_hash);
-    let outcome = index_as_worktree_with_renames(
+    run(
         &index,
         &worktree,
-        &mut recorder,
-        FastEq,
-        crate::index_as_worktree::SubmoduleStatusMock { dirty: false },
-        objects,
-        &mut gix_utils::progress::Discard,
+        crate::odb_at(&git_dir, object_hash),
         context,
         options,
     )
-    .unwrap();
-
-    let actual = records_to_expectations(&recorder.records);
-    assert_eq!(actual, expected);
-    assert_summary(&recorder.records, expected);
-    cleanup(outcome)
 }
 
 fn assert_summary(entries: &[Entry<(), ()>], expected: &[Expectation]) {
@@ -416,14 +666,14 @@ fn records_to_expectations<'a>(recs: &'a [Entry<'_, (), ()>]) -> Vec<Expectation
             Entry::Rewrite {
                 source,
                 dirwalk_entry,
-                diff,
+                similarity,
                 copy,
                 ..
             } => Expectation::Rewrite {
                 source_rela_path: source.rela_path().to_str().unwrap(),
                 dest_rela_path: dirwalk_entry.rela_path.to_str().unwrap(),
                 dest_dirwalk_status: dirwalk_entry.status,
-                diff: *diff,
+                similarity: *similarity,
                 copy: *copy,
             },
         })
@@ -445,7 +695,7 @@ enum Expectation<'a> {
         source_rela_path: &'a str,
         dest_rela_path: &'a str,
         dest_dirwalk_status: gix_dir::entry::Status,
-        diff: Option<gix_diff::blob::DiffLineStats>,
+        similarity: Option<gix_diff::rewrites::Similarity>,
         copy: bool,
     },
 }

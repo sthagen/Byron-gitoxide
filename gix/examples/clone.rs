@@ -22,21 +22,18 @@ fn main() -> Result<()> {
     let repo_url = repo_url
         .to_str()
         .ok_or_raise(|| message("The repository URL must be valid UTF-8"))?;
-    let url = gix::url::parse(repo_url)?;
-
-    println!("Url: {:?}", url.to_bstring());
-    let mut prepare_clone = gix::prepare_clone(url, &dst)?;
+    let mut prepare_clone = gix::prepare_clone(repo_url, &dst)?;
 
     println!("Cloning {} into {}...", repo_url, dst.display());
     let (mut prepare_checkout, _) =
-        prepare_clone.fetch_then_checkout(gix::progress::Discard, &gix::interrupt::IS_INTERRUPTED)?;
+        prepare_clone.fetch_then_checkout(gix::progress::Discard, &gix::interrupt::is_triggered)?;
 
     println!(
         "Checking out into {} ...",
         prepare_checkout.repo().workdir().expect("should be there").display()
     );
 
-    let (repo, _) = prepare_checkout.main_worktree(gix::progress::Discard, &gix::interrupt::IS_INTERRUPTED)?;
+    let (repo, _) = prepare_checkout.main_worktree(gix::progress::Discard, &gix::interrupt::is_triggered)?;
     println!(
         "Repo cloned into {}",
         repo.workdir().expect("directory pre-created").display()

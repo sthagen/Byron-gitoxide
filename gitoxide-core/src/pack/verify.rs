@@ -1,11 +1,14 @@
-use std::{ffi::OsStr, io, path::Path, str::FromStr, sync::atomic::AtomicBool};
+use std::{ffi::OsStr, io, path::Path, str::FromStr};
 
 use bytesize::ByteSize;
 use gix::{
     NestedProgress, Result,
     error::{ResultExt, message},
     object, odb,
-    odb::{pack, pack::index},
+    odb::{
+        pack,
+        pack::{cache, data::DecodeLimits, index},
+    },
 };
 pub use index::verify::Mode;
 pub const PROGRESS_RANGE: std::ops::RangeInclusive<u8> = 1..=2;
@@ -60,7 +63,7 @@ pub struct Context<'a, W1: io::Write, W2: io::Write> {
     pub thread_limit: Option<usize>,
     pub mode: index::verify::Mode,
     pub algorithm: Algorithm,
-    pub should_interrupt: &'a AtomicBool,
+    pub should_interrupt: &'a (dyn Fn() -> bool + Sync),
     pub object_hash: gix::hash::Kind,
 }
 
@@ -70,14 +73,14 @@ enum EitherCache<const SIZE: usize> {
 }
 
 impl<const SIZE: usize> pack::cache::DecodeEntry for EitherCache<SIZE> {
-    fn put(&mut self, pack_id: u32, offset: u64, data: &[u8], kind: object::Kind, compressed_size: usize) {
+    fn put(&mut self, pack_id: cache::Id, offset: u64, data: &[u8], kind: object::Kind, compressed_size: usize) {
         match self {
             EitherCache::Left(v) => v.put(pack_id, offset, data, kind, compressed_size),
             EitherCache::Right(v) => v.put(pack_id, offset, data, kind, compressed_size),
         }
     }
 
-    fn get(&mut self, pack_id: u32, offset: u64, out: &mut Vec<u8>) -> Option<(object::Kind, usize)> {
+    fn get(&mut self, pack_id: cache::Id, offset: u64, out: &mut Vec<u8>) -> Option<(object::Kind, usize)> {
         match self {
             EitherCache::Left(v) => v.get(pack_id, offset, out),
             EitherCache::Right(v) => v.get(pack_id, offset, out),
@@ -85,6 +88,9 @@ impl<const SIZE: usize> pack::cache::DecodeEntry for EitherCache<SIZE> {
     }
 }
 
+/// Verify a pack, pack index, or multi-pack index, enforcing `decode_limits` wherever objects are inflated.
+///
+/// Pass `DecodeLimits::default()` to verify without decode limits.
 pub fn pack_or_pack_index<W1, W2>(
     path: impl AsRef<Path>,
     mut progress: impl NestedProgress + 'static,
@@ -98,6 +104,7 @@ pub fn pack_or_pack_index<W1, W2>(
         should_interrupt,
         object_hash,
     }: Context<'_, W1, W2>,
+    decode_limits: DecodeLimits,
 ) -> Result<()>
 where
     W1: io::Write,
@@ -139,7 +146,8 @@ where
                     .ok();
                     e
                 })
-                .ok();
+                .ok()
+                .map(|pack| pack.with_decode_limits(decode_limits));
 
             idx.verify_integrity(
                 pack.as_ref().map(|p| gix::odb::pack::index::verify::PackContext {
@@ -159,15 +167,18 @@ where
         }
         "" => match path.file_name() {
             Some(file_name) if file_name == "multi-pack-index" => {
-                let multi_index = gix::odb::pack::multi_index::File::at(path, None)?;
+                let multi_index = gix::odb::pack::multi_index::File::at(path)?;
                 let res = multi_index.verify_integrity(
                     &mut progress,
                     should_interrupt,
-                    gix::odb::pack::index::verify::integrity::Options {
-                        verify_mode: mode,
-                        traversal: algorithm.into(),
-                        thread_limit,
-                        make_pack_lookup_cache: cache,
+                    pack::multi_index::verify::integrity::Options {
+                        pack: pack::index::verify::integrity::Options {
+                            verify_mode: mode,
+                            traversal: algorithm.into(),
+                            thread_limit,
+                            make_pack_lookup_cache: cache,
+                        },
+                        decode_limits,
                     },
                 )?;
                 match output_statistics {

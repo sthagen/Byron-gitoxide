@@ -7,6 +7,11 @@ fn parse_version() -> TestResult {
         git_version_from_bytes(b"git version 2.32.1 (Apple Git-133)")?,
         (2, 32, 1)
     );
+    assert_eq!(
+        git_version_from_bytes(b"git version 2.50.1.windows.1\r\n")?,
+        (2, 50, 1),
+        "Git for Windows suffixes do not affect the version gate"
+    );
     Ok(())
 }
 
@@ -77,6 +82,33 @@ fn configure_command_clears_external_config() -> TestResult {
             "inherited command-scope configuration must also be discarded"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn configure_command_limits_repository_discovery_to_the_fixture() -> TestResult {
+    let parent = tempfile::tempdir()?;
+    git(parent.path(), "init")?;
+    git(parent.path(), "config fixture.scope parent")?;
+    let fixture = parent.path().join("fixture");
+    let nested = fixture.join("nested");
+    std::fs::create_dir_all(&nested)?;
+
+    let mut cmd = git_command(&fixture);
+    let result = configure_command(&mut cmd, object_hash(), ["config", "--get", "fixture.scope"], &fixture).output()?;
+    assert_eq!(result.status.code(), Some(1), "Git must skip the parent config");
+
+    git(&fixture, "init")?;
+    git(&fixture, "config fixture.scope fixture")?;
+    let mut cmd = git_command(&fixture);
+    let result = configure_command(&mut cmd, object_hash(), ["config", "--get", "fixture.scope"], &fixture)
+        .current_dir(nested)
+        .output()?;
+    assert!(
+        result.status.success(),
+        "Git can discover a repository inside the fixture"
+    );
+    assert_eq!(result.stdout.to_str()?.trim(), "fixture");
     Ok(())
 }
 
@@ -261,7 +293,7 @@ fn bash_program_ok_for_platform() -> TestResult {
     for_version
         .stdout
         .lines()
-        .nth(0)
+        .next()
         .expect("`--version` output has first line");
 
     let for_uname_os = std::process::Command::new(path).args(["-c", "uname -o"]).output()?;
@@ -313,6 +345,32 @@ fn invoke_bash_runs_in_given_working_directory() -> TestResult {
     let dir = tempfile::TempDir::new()?;
     invoke_bash(dir.path(), "printf '%s' hello > out");
     assert_eq!(std::fs::read(dir.path().join("out"))?, b"hello");
+    Ok(())
+}
+
+#[test]
+fn fixture_diagnostics_report_silent_failures_without_changing_stderr_baselines() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut cmd = command_with_environment_snapshot(bash_program());
+    let output = configure_git_environment(&mut cmd, dir.path())
+        .current_dir(dir.path())
+        .arg("-c")
+        .arg(format!(
+            "{BASH_FIXTURE_PRELUDE}\nset -e\n(printf 'baseline\\n' >&2) 2>baseline\ncommand -v __gix_testtools_missing_command__"
+        ))
+        .output()?;
+
+    assert_eq!(output.status.code(), Some(1), "the silent lookup failure is preserved");
+    let diagnostic = output.stderr.as_bstr();
+    assert!(
+        diagnostic.contains_str("command -v __gix_testtools_missing_command__"),
+        "diagnostics identify the failed command: {diagnostic}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("baseline"))?,
+        "baseline\n",
+        "diagnostics stay outside redirected fixture stderr"
+    );
     Ok(())
 }
 
@@ -524,7 +582,7 @@ fn gitignore_fallback_normalizes_windows_path_separators() {
 }
 
 #[test]
-fn archive_required_fixtures_use_a_separate_cache_directory() {
+fn archive_required_fixtures_use_a_separate_cache_directory() -> TestResult {
     // Archive-required fixtures must not share the normal generated fixture
     // cache. Otherwise, a previous script run can leave platform-specific
     // output behind and make a later archive-required request skip extraction.
@@ -537,7 +595,7 @@ fn archive_required_fixtures_use_a_separate_cache_directory() {
         Some(gix_hash::Kind::default()),
         &1234,
         None,
-    );
+    )?;
     let (_, archived_dir) = force_and_dir(
         None,
         &fixture_base,
@@ -545,7 +603,7 @@ fn archive_required_fixtures_use_a_separate_cache_directory() {
         Some(gix_hash::Kind::default()),
         &1234,
         Some("archive"),
-    );
+    )?;
 
     assert_ne!(generated_dir, archived_dir);
     assert!(
@@ -553,6 +611,7 @@ fn archive_required_fixtures_use_a_separate_cache_directory() {
             .components()
             .any(|component| component.as_os_str() == "archive")
     );
+    Ok(())
 }
 
 struct Included;
@@ -781,7 +840,7 @@ fn stale_required_archives_are_unavailable_instead_of_generated() -> TestResult 
 }
 
 #[test]
-fn required_archives_use_a_dedicated_cache_directory() {
+fn required_archives_use_a_dedicated_cache_directory() -> TestResult {
     let fixture_base = Path::new("tests").join("fixtures");
     let (_, generated_dir) = force_and_dir(
         None,
@@ -790,7 +849,7 @@ fn required_archives_use_a_dedicated_cache_directory() {
         Some(gix_hash::Kind::default()),
         &1234,
         None,
-    );
+    )?;
     let (_, preferred_archive_dir) = force_and_dir(
         None,
         &fixture_base,
@@ -798,7 +857,7 @@ fn required_archives_use_a_dedicated_cache_directory() {
         Some(gix_hash::Kind::default()),
         &1234,
         Some("archive"),
-    );
+    )?;
     let (_, required_archive_dir) = force_and_dir(
         None,
         &fixture_base,
@@ -806,7 +865,7 @@ fn required_archives_use_a_dedicated_cache_directory() {
         Some(gix_hash::Kind::default()),
         &1234,
         Some("required-archive"),
-    );
+    )?;
 
     assert_ne!(required_archive_dir, generated_dir);
     assert_ne!(required_archive_dir, preferred_archive_dir);
@@ -815,4 +874,5 @@ fn required_archives_use_a_dedicated_cache_directory() {
             .components()
             .any(|component| component.as_os_str() == "required-archive")
     );
+    Ok(())
 }

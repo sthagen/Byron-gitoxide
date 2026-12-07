@@ -13,7 +13,7 @@ use gix_object::FindExt;
 use gix_parallel::{Reduce, in_parallel_if};
 
 #[cfg(windows)]
-use crate::fscache::{FsCache, Metadata as FsCacheMetadata};
+use crate::fscache::FsCache;
 use crate::index_as_worktree::types::ConflictIndexEntry;
 use crate::{
     AtomicU64, SymlinkCheck,
@@ -39,6 +39,8 @@ use crate::{
 /// The `pathspec` is used to determine which index entries to check for status in the first place.
 ///
 /// `objects` is used to access the version of an object in the object database for direct comparison.
+/// `should_interrupt` requests cancellation when it returns `true`. The outcome counts the entries
+/// processed so far.
 ///
 /// **It's important to note that the `index` should have its [timestamp updated](gix_index::State::set_timestamp()) with a timestamp
 /// from just before making this call *if* [entries were updated](Outcome::entries_to_update)**
@@ -65,8 +67,8 @@ pub fn index_as_worktree<'index, T, U, Find>(
         pathspec,
         stack,
         filter,
-        should_interrupt,
-    }: Context<'_>,
+    }: Context,
+    should_interrupt: impl Fn() -> bool + Sync,
     options: Options,
 ) -> Result<Outcome>
 where
@@ -100,7 +102,8 @@ where
                                              thread_limit = ?thread_limit);
 
     let entries_skipped_by_common_prefix = num_entries - entries.len();
-    let (skipped_by_pathspec, skipped_by_entry_flags, symlink_metadata_calls, entries_to_update) = Default::default();
+    let (skipped_by_pathspec, skipped_by_entry_flags, entries_to_update) = Default::default();
+    let symlink_metadata_calls = AtomicUsize::new(0);
     let (worktree_bytes, worktree_reads, odb_bytes, odb_reads, racy_clean) = Default::default();
 
     num_entries = entries.len();
@@ -110,7 +113,7 @@ where
     let new_state = {
         let options = &options;
         let (skipped_by_pathspec, skipped_by_entry_flags) = (&skipped_by_pathspec, &skipped_by_entry_flags);
-        let (symlink_metadata_calls, entries_to_update) = (&symlink_metadata_calls, &entries_to_update);
+        let entries_to_update = &entries_to_update;
         let (racy_clean, worktree_bytes) = (&racy_clean, &worktree_bytes);
         let (worktree_reads, odb_bytes, odb_reads) = (&worktree_reads, &odb_bytes, &odb_reads);
         move |_| {
@@ -129,7 +132,7 @@ where
 
                     skipped_by_pathspec,
                     skipped_by_entry_flags,
-                    symlink_metadata_calls,
+                    symlink_metadata_calls: 0,
                     entries_to_update,
                     racy_clean,
                     worktree_reads,
@@ -144,15 +147,14 @@ where
             )
         }
     };
+    let interrupted = &should_interrupt;
     in_parallel_if(
         || true, // TODO: heuristic: when is parallelization not worth it? Git says 500 items per thread, but to 20 threads, we can be more fine-grained though.
-        gix_utils::interrupt::Iter::new(
-            OffsetIter {
-                inner: entries.chunks(chunk_size),
-                offset: entry_index_offset,
-            },
-            should_interrupt,
-        ),
+        OffsetIter {
+            inner: entries.chunks(chunk_size),
+            offset: entry_index_offset,
+        }
+        .take_while(|_| !interrupted()),
         thread_limit,
         new_state,
         |(entry_offset, chunk_entries), (state, blobdiff, submdule, objects, pathspec)| {
@@ -165,7 +167,7 @@ where
                 // `Repository::is_dirty`), stop promptly instead of finishing the whole chunk.
                 // Without this, an in-flight chunk would run to completion (~several hundred entries)
                 // even after another worker already found the first change.
-                if should_interrupt.load(Ordering::Relaxed) {
+                if interrupted() {
                     break;
                 }
                 let absolute_entry_index = entry_offset + idx;
@@ -201,6 +203,10 @@ where
                 if let Some(res) = res {
                     out.push(res);
                 }
+            }
+            let metadata_calls = std::mem::take(&mut state.symlink_metadata_calls);
+            if metadata_calls != 0 {
+                symlink_metadata_calls.fetch_add(metadata_calls, Ordering::Relaxed);
             }
             out
         },
@@ -247,7 +253,7 @@ struct State<'a, 'b> {
 
     skipped_by_pathspec: &'a AtomicUsize,
     skipped_by_entry_flags: &'a AtomicUsize,
-    symlink_metadata_calls: &'a AtomicUsize,
+    symlink_metadata_calls: usize,
     entries_to_update: &'a AtomicUsize,
     racy_clean: &'a AtomicUsize,
     worktree_bytes: &'a AtomicU64,
@@ -391,26 +397,23 @@ impl<'index> State<'_, 'index> {
             }
         };
 
-        // Acquire metadata. On Windows we consult the precomputed stats first and
+        // Acquire metadata. On Windows we consult the cached metadata first and
         // only fall back to a syscall on miss; on other platforms per-file
         // `lstat` is already fast, so we just do the syscall directly.
         #[cfg(windows)]
-        let metadata = if let Some(cached) = self.fscache.as_mut().and_then(|c| c.get(rela_path)) {
-            FsCacheMetadata::Cached(cached)
-        } else {
-            self.symlink_metadata_calls.fetch_add(1, Ordering::Relaxed);
-            match live_metadata(worktree_path)? {
-                Some(md) => FsCacheMetadata::Live(md),
-                None => return Ok(Some(Change::Removed.into())),
-            }
-        };
+        let cached = self.fscache.as_mut().and_then(|c| c.get(rela_path));
         #[cfg(not(windows))]
-        let metadata = {
-            self.symlink_metadata_calls.fetch_add(1, Ordering::Relaxed);
-            match live_metadata(worktree_path)? {
+        let cached: Option<&gix_index::fs::Metadata> = None;
+        let live;
+        let metadata = if let Some(cached) = cached {
+            cached
+        } else {
+            self.symlink_metadata_calls += 1;
+            live = match live_metadata(worktree_path)? {
                 Some(md) => md,
                 None => return Ok(Some(Change::Removed.into())),
-            }
+            };
+            &live
         };
 
         // Handle directory: index entries are normally only for files/symlinks.
@@ -431,21 +434,13 @@ impl<'index> State<'_, 'index> {
             return Ok(Some(EntryStatus::IntentToAdd));
         }
 
-        #[cfg(windows)]
-        let new_stat = metadata
-            .to_stat()
-            .or_raise(|| message("The clock was off when reading file metadata"))?;
-        #[cfg(not(windows))]
-        let new_stat = gix_index::entry::Stat::from_fs(&metadata)
+        let new_stat = gix_index::entry::Stat::from_fs(metadata)
             .or_raise(|| message("The clock was off when reading file metadata"))?;
 
-        #[cfg(windows)]
-        let mode_change = metadata.mode_change(entry.mode, self.options.fs.symlink, self.options.fs.executable_bit);
-        #[cfg(not(windows))]
         let mode_change =
             entry
                 .mode
-                .change_to_match_fs(&metadata, self.options.fs.symlink, self.options.fs.executable_bit);
+                .change_to_match_fs(metadata, self.options.fs.symlink, self.options.fs.executable_bit);
         let executable_bit_changed = match mode_change {
             Some(gix_index::entry::mode::Change::Type { new_mode }) => {
                 return Ok(Some(
@@ -630,7 +625,7 @@ where
                 .filter
                 .convert_to_git(
                     file,
-                    self.path,
+                    gix_path::from_bstr(self.rela_path)?.as_ref(),
                     &mut |_path, attrs| {
                         platform.matching_attributes(attrs);
                     },
@@ -670,6 +665,19 @@ impl<'a, T> Iterator for OffsetIter<'a, T> {
 }
 
 impl Conflict {
+    /// Return the two-letter unmerged status code used by `git status --short` and `--porcelain=v1`.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Conflict::BothDeleted => "DD",
+            Conflict::AddedByUs => "AU",
+            Conflict::DeletedByThem => "UD",
+            Conflict::AddedByThem => "UA",
+            Conflict::DeletedByUs => "DU",
+            Conflict::BothAdded => "AA",
+            Conflict::BothModified => "UU",
+        }
+    }
+
     /// Given `entries` and `path_backing` obtained from an [index](gix_index::State), inspect up to three consecutive
     /// conflict-stage entries starting at `start_index` whose path equals `entry_path`.
     ///

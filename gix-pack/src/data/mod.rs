@@ -77,27 +77,62 @@ pub enum Version {
     V3,
 }
 
+/// Byte limits for pack decoding. A limit of `None` allows any representable size.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeLimits {
+    /// Maximum inflated bytes per pack entry, including a delta's instructions.
+    pub max_entry_bytes: Option<u64>,
+    /// Maximum decoded payload bytes needed for one decoder's workspace.
+    /// This is not a per-object size limit: decoding may fail even when the final object fits.
+    ///
+    /// Lookup decoding uses two slots sized for the largest object in the chain it must resolve,
+    /// plus the inflated instructions for the entire chain it resolves. A direct entry or a cache hit
+    /// that supplies the requested object needs only that payload's size.
+    ///
+    /// Delta-tree traversal checks each task independently: the inflated payload for an undeltified
+    /// root, or the sum of the parent object, inflated instructions, and result for a delta. It does
+    /// not combine usage across workers or count other bases retained by the tree.
+    ///
+    /// This bounds the required payload lengths, not allocated capacity or total memory. It does
+    /// not account for chain metadata, inflater state, or allocations made by a cache or resolver
+    /// before it returns a base.
+    pub max_decode_workspace_bytes: Option<u64>,
+}
+
 /// A pack data file
 pub struct File<T = MMap> {
     data: T,
     path: std::path::PathBuf,
-    /// A value to represent this pack uniquely when used with cache lookup, or a way to identify this pack by its location on disk.
-    /// The same location on disk should yield the same id.
+    /// Identifies this pack's location within its owning object store.
     ///
-    /// These must be unique per pack and must be stable, that is they don't change if the pack doesn't change.
-    /// If the same id is assigned (or reassigned) to different packs, pack creation or cache access will fail in hard-to-debug ways.
-    ///
-    /// This value is controlled by the owning object store, which can use it in whichever way it wants as long as the above constraints are met.
+    /// Object stores can assign this value, provided that each pack has a unique ID while its locations are in use.
     pub id: Id,
+    /// Process-local key for the decode cache, independent of the pack's location `id`.
+    ///
+    /// Reopening a pack gets a fresh key so stale cache entries cannot be reused. If the key space is
+    /// exhausted, this is `None` and decoding bypasses the cache.
+    cache_id: Option<crate::cache::Id>,
     version: Version,
     num_objects: u32,
     /// The kind of hash contained within. This is entirely determined by the caller, and repositories have to know which hash to use
     /// based on their configuration.
     object_hash: gix_hash::Kind,
-    /// The maximum size of a single allocation caused by user-controlled on-disk pack data.
-    ///
-    /// If `None`, no additional limit is enforced.
-    pub alloc_limit_bytes: Option<usize>,
+    decode_limits: DecodeLimits,
+}
+
+/// Builders
+impl<T> File<T>
+where
+    T: crate::FileData,
+{
+    /// Set the limits enforced when decoding this pack.
+    pub fn with_decode_limits(mut self, limits: DecodeLimits) -> Self {
+        if self.decode_limits != limits {
+            self.cache_id = crate::cache::Id::allocate();
+            self.decode_limits = limits;
+        }
+        self
+    }
 }
 
 /// Information about the pack data file itself
@@ -121,6 +156,11 @@ where
     pub fn object_hash(&self) -> gix_hash::Kind {
         self.object_hash
     }
+    /// The limits enforced when decoding this pack.
+    pub fn decode_limits(&self) -> DecodeLimits {
+        self.decode_limits
+    }
+
     /// The position of the byte one past the last pack entry, or in other terms, the first byte of the trailing hash.
     pub fn pack_end(&self) -> usize {
         self.data.len() - self.object_hash.len_in_bytes()

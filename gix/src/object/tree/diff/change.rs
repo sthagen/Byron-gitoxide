@@ -11,8 +11,10 @@ impl Change<'_, '_, '_> {
     /// deletion or rewrite.
     /// Use `resource_cache` to store the diffable data and possibly reuse previously stored data, usually obtained with
     /// [Repository::diff_resource_cache()].
-    /// Afterward the platform, which holds on to `resource_cache`, can be used to perform ready-made operations on the
-    /// pre-set resources.
+    /// Use the returned platform's [`lines`](crate::object::blob::diff::Platform::lines) or
+    /// [`line_counts`](crate::object::blob::diff::Platform::line_counts) to compare the prepared text.
+    /// Line terminators are included unless [`strip_line_terminators`](crate::object::blob::diff::Platform::strip_line_terminators)
+    /// is enabled.
     ///
     /// ### Warning about Memory Consumption
     ///
@@ -22,7 +24,7 @@ impl Change<'_, '_, '_> {
         resource_cache: &'b mut gix_diff::blob::Platform,
     ) -> Result<crate::object::blob::diff::Platform<'b>> {
         resource_cache.set_resource_by_change((*self).into(), &self.id().repo.objects)?;
-        Ok(crate::object::blob::diff::Platform { resource_cache })
+        Ok(crate::object::blob::diff::Platform::new(resource_cache))
     }
 }
 
@@ -70,7 +72,7 @@ impl<'a> From<Change<'a, '_, '_>> for gix_diff::tree_with_rewrites::ChangeRef<'a
                 source_relation,
                 source_entry_mode,
                 source_id,
-                diff,
+                similarity,
                 entry_mode,
                 location,
                 id,
@@ -81,7 +83,7 @@ impl<'a> From<Change<'a, '_, '_>> for gix_diff::tree_with_rewrites::ChangeRef<'a
                 source_entry_mode,
                 source_relation,
                 source_id: source_id.detach(),
-                diff,
+                similarity,
                 entry_mode,
                 id: id.detach(),
                 location,
@@ -142,7 +144,7 @@ impl<'a, 'old, 'new> Change<'a, 'old, 'new> {
                 source_entry_mode,
                 source_relation,
                 source_id,
-                diff,
+                similarity,
                 entry_mode,
                 id,
                 location,
@@ -153,7 +155,7 @@ impl<'a, 'old, 'new> Change<'a, 'old, 'new> {
                 source_relation,
                 source_entry_mode,
                 source_id: source_id.attach(old_repo),
-                diff,
+                similarity,
                 entry_mode,
                 location,
                 id: id.attach(new_repo),
@@ -209,7 +211,7 @@ impl Change<'_, '_, '_> {
                 source_relation,
                 source_entry_mode,
                 source_id,
-                diff,
+                similarity,
                 entry_mode,
                 id,
                 relation,
@@ -220,7 +222,7 @@ impl Change<'_, '_, '_> {
                 source_entry_mode,
                 source_relation,
                 source_id: source_id.detach(),
-                diff,
+                similarity,
                 entry_mode,
                 id: id.detach(),
                 copy,
@@ -274,7 +276,7 @@ impl crate::ext::TreeDiffChangeExt for gix_diff::tree_with_rewrites::Change {
                 source_relation,
                 source_entry_mode,
                 source_id,
-                diff,
+                similarity,
                 entry_mode,
                 id,
                 copy,
@@ -285,7 +287,7 @@ impl crate::ext::TreeDiffChangeExt for gix_diff::tree_with_rewrites::Change {
                 source_relation: *source_relation,
                 source_entry_mode: *source_entry_mode,
                 source_id: source_id.attach(old_repo),
-                diff: *diff,
+                similarity: *similarity,
                 entry_mode: *entry_mode,
                 id: id.attach(new_repo),
                 copy: *copy,

@@ -1,5 +1,4 @@
 use crate::error::message;
-use std::sync::atomic::AtomicBool;
 
 use crate::{
     Error, Repository, Result,
@@ -10,7 +9,7 @@ use crate::{
 use gix_status::index_as_worktree::traits::{CompareBlobs, SubmoduleStatus};
 
 /// Options for use with [Repository::index_worktree_status()].
-#[derive(Default, Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Options {
     /// The way all output should be sorted.
     ///
@@ -35,10 +34,24 @@ pub struct Options {
     /// Note that there is no git-configuration specific to index-worktree rename tracking.
     /// When rewrite tracking is enabled, there will be a delay for some entries as they partake in the rename-analysis.
     pub rewrites: Option<gix_diff::Rewrites>,
-    /// If set, don't use more than this amount of threads for the tracked modification check.
-    /// Otherwise, usually use as many threads as there are logical cores.
-    /// A value of 0 is interpreted as no-limit
+    /// The maximum number of threads for the tracked modification check. `None` and `Some(0)` use
+    /// the available logical cores.
+    ///
+    /// Defaults to `Some(3)` on macOS, where more threads mostly add system time to `lstat` calls,
+    /// and `None` elsewhere. This cap can increase elapsed time when many worktree files need to be read
+    /// and hashed. In those cases, a higher limit or `None`/`Some(0)` can improve performance.
     pub thread_limit: Option<usize>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            sorting: None,
+            dirwalk_options: None,
+            rewrites: None,
+            thread_limit: gix_status::index_as_worktree::Options::default().thread_limit,
+        }
+    }
 }
 
 impl Repository {
@@ -50,7 +63,7 @@ impl Repository {
     /// * `patterns`
     ///     - Optional patterns to use to limit the paths to look at. If empty, all paths are considered.
     /// * `delegate`
-    ///     - The sink for receiving all status data.
+    ///     - Receives status data and can stop the operation by returning [`std::ops::ControlFlow::Break`].
     /// * `compare`
     ///     - The implementations for fine-grained control over what happens if a hash must be recalculated.
     /// * `submodule`
@@ -58,7 +71,7 @@ impl Repository {
     /// * `progress`
     ///     - A progress indication for index modification checks.
     /// * `should_interrupt`
-    ///     - A flag to stop the whole operation.
+    ///     - A predicate that requests cancellation when it returns `true`.
     /// * `options`
     ///     - Additional configuration for all parts of the operation.
     ///
@@ -78,7 +91,7 @@ impl Repository {
         compare: impl CompareBlobs<Output = T> + Send + Clone,
         submodule: impl SubmoduleStatus<Output = U> + Send + Clone,
         progress: &mut dyn gix_utils::progress::Progress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: impl Fn() -> bool + Sync,
         options: Options,
     ) -> Result<gix_status::index_as_worktree_with_renames::Outcome>
     where
@@ -99,7 +112,7 @@ impl Repository {
 
         let cwd = self.current_dir();
         let git_dir_realpath = crate::path::realpath_opts(self.git_dir(), cwd, crate::path::realpath::MAX_SYMLINKS)?;
-        let fs_caps = self.filesystem_options()?;
+        let fs_caps = self.config.fs_capabilities(None)?;
         let fscache = config::tree::Core::FS_CACHE
             .enrich_error(self.config.resolved.boolean(config::tree::Core::FS_CACHE))
             .with_lenient_default(self.config.lenient_config)?
@@ -127,13 +140,13 @@ impl Repository {
             gix_status::index_as_worktree_with_renames::Context {
                 pathspec: pathspec.search,
                 resource_cache,
-                should_interrupt,
                 dirwalk: gix_status::index_as_worktree_with_renames::DirwalkContext {
                     git_dir_realpath: git_dir_realpath.as_path(),
                     current_dir: cwd,
                     ignore_case_index_lookup: accelerate_lookup.as_ref(),
                 },
             },
+            should_interrupt,
             gix_status::index_as_worktree_with_renames::Options {
                 sorting: options.sorting,
                 tracked_file_modifications: gix_status::index_as_worktree::Options {
@@ -157,36 +170,51 @@ impl Repository {
         options: Option<&crate::dirwalk::Options>,
     ) -> Result<crate::Pathspec<'_>> {
         let empty_patterns_match_prefix = options.is_some_and(|opts| opts.empty_patterns_match_prefix);
-        let attrs_and_excludes = self.attributes(
-            index,
-            crate::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
-            crate::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
-            None,
-        )?;
-        crate::Pathspec::new(
-            self,
+        self.pathspec(
             empty_patterns_match_prefix,
             patterns,
             true, /* inherit ignore case */
-            move || Ok(attrs_and_excludes.inner),
+            index,
+            crate::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
         )
     }
 }
 
 /// An implementation of a trait to use with [`Repository::index_worktree_status()`] to compute the submodule status
 /// using [Submodule::status()](crate::Submodule::status()).
-#[derive(Clone)]
 pub struct BuiltinSubmoduleStatus {
     mode: crate::status::Submodule,
     #[cfg(feature = "parallel")]
     repo: crate::ThreadSafeRepository,
     #[cfg(not(feature = "parallel"))]
     git_dir: std::path::PathBuf,
+    #[cfg(not(feature = "parallel"))]
+    open_options: crate::open::Options,
+    #[cfg(not(feature = "parallel"))]
+    work_dir: Option<std::path::PathBuf>,
     submodule_paths: Vec<BString>,
+}
+
+impl Clone for BuiltinSubmoduleStatus {
+    fn clone(&self) -> Self {
+        Self {
+            mode: self.mode,
+            #[cfg(feature = "parallel")]
+            repo: self.repo.clone(),
+            #[cfg(not(feature = "parallel"))]
+            git_dir: self.git_dir.clone(),
+            #[cfg(not(feature = "parallel"))]
+            open_options: self.open_options.clone_with_trust(),
+            #[cfg(not(feature = "parallel"))]
+            work_dir: self.work_dir.clone(),
+            submodule_paths: self.submodule_paths.clone(),
+        }
+    }
 }
 
 ///
 mod submodule_status {
+    use std::ops::ControlFlow;
 
     use crate::{Result, config::cache::util::ApplyLeniency};
     use crate::{
@@ -202,7 +230,7 @@ mod submodule_status {
             let local_repo = repo.to_thread_local();
             let submodule_paths = match local_repo.submodules() {
                 Ok(Some(sm)) => {
-                    let mut v: Vec<_> = sm.filter_map(|sm| sm.path().ok()).collect();
+                    let mut v: Vec<_> = sm.filter_map(|sm| sm.try_path().transpose()).collect::<Result<_>>()?;
                     v.sort();
                     v
                 }
@@ -215,6 +243,10 @@ mod submodule_status {
                 repo,
                 #[cfg(not(feature = "parallel"))]
                 git_dir: local_repo.git_dir().to_owned(),
+                #[cfg(not(feature = "parallel"))]
+                open_options: local_repo.open_options().clone_with_trust(),
+                #[cfg(not(feature = "parallel"))]
+                work_dir: local_repo.workdir().map(ToOwned::to_owned),
                 submodule_paths,
             })
         }
@@ -223,33 +255,53 @@ mod submodule_status {
     impl gix_status::index_as_worktree::traits::SubmoduleStatus for BuiltinSubmoduleStatus {
         type Output = crate::submodule::Status;
 
-        fn status(&mut self, _entry: &gix_index::Entry, rela_path: &BStr) -> Result<Option<Self::Output>> {
+        fn status(&mut self, entry: &gix_index::Entry, rela_path: &BStr) -> Result<Option<Self::Output>> {
             use bstr::ByteSlice;
-            if self
-                .submodule_paths
-                .binary_search_by(|path| path.as_bstr().cmp(rela_path))
-                .is_err()
-            {
+            if matches!(
+                self.mode,
+                Submodule::Given {
+                    ignore: crate::submodule::config::Ignore::All,
+                    ..
+                }
+            ) {
                 return Ok(None);
             }
             #[cfg(feature = "parallel")]
             let repo = self.repo.to_thread_local();
             #[cfg(not(feature = "parallel"))]
-            let Ok(repo) = crate::open(&self.git_dir) else {
+            let Ok(mut repo) = crate::open_opts(&self.git_dir, self.open_options.clone_with_trust()) else {
                 return Ok(None);
             };
-            let Ok(Some(mut submodules)) = repo.submodules() else {
-                return Ok(None);
-            };
-            let Some(sm) = submodules.find(|sm| sm.path().is_ok_and(|path| path == rela_path)) else {
-                return Ok(None);
+            #[cfg(not(feature = "parallel"))]
+            {
+                // Preserve the captured state without requiring its checkout directory to still exist.
+                repo.work_tree.clone_from(&self.work_dir);
+            }
+            let sm = if self
+                .submodule_paths
+                .binary_search_by(|path| path.as_bstr().cmp(rela_path))
+                .is_ok()
+            {
+                let mut found = None;
+                if let Some(submodules) = repo.submodules()? {
+                    for sm in submodules {
+                        if sm.try_path()?.is_some_and(|path| path == rela_path) {
+                            found = Some(sm);
+                            break;
+                        }
+                    }
+                }
+                found
+            } else {
+                None
             };
             let (ignore, check_dirty) = match self.mode {
                 Submodule::AsConfigured { check_dirty } => {
-                    // diff.ignoreSubmodules is the global setting, and if it exists, it overrides the submodule's own ignore setting.
+                    // An eligible diff.ignoreSubmodules setting overrides the submodule's own ignore setting.
                     let global_ignore = repo
-                        .config_snapshot()
-                        .string(config::tree::Diff::IGNORE_SUBMODULES)
+                        .config
+                        .resolved
+                        .string_filter(config::tree::Diff::IGNORE_SUBMODULES, repo.filter_config_section())
                         .map(|value| config::tree::Diff::IGNORE_SUBMODULES.try_into_ignore(value))
                         .transpose()
                         .with_leniency(repo.config.lenient_config)?;
@@ -257,13 +309,47 @@ mod submodule_status {
                         (ignore, check_dirty)
                     } else {
                         // If no global ignore is set, use the submodule's ignore setting.
-                        let ignore = sm.ignore()?.unwrap_or_default();
+                        let ignore = sm
+                            .as_ref()
+                            .map(crate::Submodule::ignore)
+                            .transpose()?
+                            .flatten()
+                            .unwrap_or_default();
                         (ignore, check_dirty)
                     }
                 }
                 Submodule::Given { ignore, check_dirty } => (ignore, check_dirty),
             };
-            let status = sm.status(ignore, check_dirty)?;
+            let status = match sm {
+                Some(sm) => sm.status(ignore, check_dirty)?,
+                None => {
+                    if ignore == crate::submodule::config::Ignore::All {
+                        return Ok(None);
+                    }
+                    let Some(worktree_gitdir) = crate::submodule::worktree_gitdir(&repo, rela_path)? else {
+                        return Ok(None);
+                    };
+                    let Some(git_dir) = crate::submodule::git_dir_from_worktree_gitdir(&worktree_gitdir, true)? else {
+                        return Ok(None);
+                    };
+                    let sm_repo = match crate::submodule::open(&repo, &git_dir, rela_path)? {
+                        ControlFlow::Break(git_dir) => return Err(crate::open::related_repository_skipped(&git_dir)),
+                        ControlFlow::Continue(None) => return Ok(None),
+                        ControlFlow::Continue(Some(repo)) => repo,
+                    };
+                    crate::submodule::Status {
+                        state: crate::submodule::State {
+                            repository_exists: true,
+                            is_old_form: worktree_gitdir.is_dir(),
+                            worktree_checkout: true,
+                            superproject_configuration: false,
+                        },
+                        index_id: Some(entry.id),
+                        ..Default::default()
+                    }
+                    .with_worktree_status(&sm_repo, ignore, check_dirty, &mut |s| s)?
+                }
+            };
             Ok(status.is_dirty().and_then(|dirty| dirty.then_some(status)))
         }
     }
@@ -284,17 +370,7 @@ mod submodule_status {
 /// Changes to the index are collected and it's possible to write the index back using [Outcome::write_changes()](crate::status::Outcome).
 /// Note that these changes are not observable, they will always be kept.
 ///
-/// ### Parallel Operation
-///
-/// Note that without the `parallel` feature, the iterator becomes 'serial', which means all status will be computed in advance
-/// and it's non-interruptible, yielding worse performance for is-dirty checks for instance as interruptions won't happen.
-/// It's a crutch that is just there to make single-threaded applications possible at all, as it's not really an iterator
-/// anymore. If this matters, better run [Repository::index_worktree_status()] by hand as it provides all control one would need,
-/// just not as an iterator.
-///
-/// Also, even with `parallel` set, the first call to `next()` will block until there is an item available, without a chance
-/// to interrupt unless [`status::Platform::should_interrupt_*()`](crate::status::Platform::should_interrupt_shared()) was
-/// configured.
+/// See [`crate::status::Iter`] for how cancellation is reported.
 pub struct Iter {
     inner: crate::status::Iter,
 }
@@ -344,12 +420,12 @@ pub enum Item {
         /// It will also be `Some(dir_status)` if that option was [CollapsedEntriesEmissionMode::All](gix_dir::walk::CollapsedEntriesEmissionMode::All).
         dirwalk_entry_collapsed_directory_status: Option<gix_dir::entry::Status>,
         /// The object id as it would appear if the entry was written to the object database, specifically hashed in order to determine equality.
-        /// Note that it doesn't (necessarily) exist in the object database, and may be [null](gix_hash::ObjectId::null) if no hashing
-        /// was performed.
-        dirwalk_entry_id: gix_hash::ObjectId,
-        /// It's `None` if the 'source.id' is equal to `dirwalk_entry_id`, as identity made an actual diff computation unnecessary.
-        /// Otherwise, and if enabled, it's `Some(stats)` to indicate how similar both entries were.
-        diff: Option<gix_diff::blob::DiffLineStats>,
+        /// Note that it doesn't (necessarily) exist in the object database, and is `None` if hashing was not performed or the file could not be read.
+        /// Unavailable IDs do not establish identity.
+        dirwalk_entry_id: Option<gix_hash::ObjectId>,
+        /// The content similarity used to match entries with different object IDs.
+        /// It's `None` for an identity match. A score of 100% does not imply identical contents.
+        similarity: Option<gix_diff::rewrites::Similarity>,
         /// If true, this rewrite is created by copy, and 'source.id' is pointing to its source.
         /// Otherwise, it's a rename, and 'source.id' points to a deleted object,
         /// as renames are tracked as deletions and additions of the same or similar content.
@@ -386,10 +462,10 @@ pub enum RewriteSource {
         /// if [gix_dir::walk::Options::emit_collapsed] was [CollapsedEntriesEmissionMode::OnStatusMismatch](gix_dir::walk::CollapsedEntriesEmissionMode::OnStatusMismatch).
         /// It will also be `Some(dir_status)` if that option was [CollapsedEntriesEmissionMode::All](gix_dir::walk::CollapsedEntriesEmissionMode::All).
         source_dirwalk_entry_collapsed_directory_status: Option<gix_dir::entry::Status>,
-        /// The object id as it would appear if the entry was written to the object database.
-        /// It's the same as [`dirwalk_entry_id`](Item::Rewrite), or `diff` is `Some(_)` to indicate that the copy
+        /// The object ID as it would appear in the object database, or `None` if its hash is unavailable.
+        /// It's the same available ID as [`dirwalk_entry_id`](Item::Rewrite), or `similarity` is `Some(_)` to indicate that the copy
         /// was determined by similarity, not by content equality.
-        source_dirwalk_entry_id: gix_hash::ObjectId,
+        source_dirwalk_entry_id: Option<gix_hash::ObjectId>,
     },
 }
 
@@ -519,14 +595,14 @@ pub mod iter {
                     dirwalk_entry,
                     dirwalk_entry_collapsed_directory_status,
                     dirwalk_entry_id,
-                    diff,
+                    similarity,
                     copy,
                 } => Item::Rewrite {
                     source: source.into(),
                     dirwalk_entry,
                     dirwalk_entry_collapsed_directory_status,
                     dirwalk_entry_id,
-                    diff,
+                    similarity,
                     copy,
                 },
             }
@@ -572,13 +648,12 @@ pub mod iter {
 
     /// Access
     impl super::Iter {
-        /// Return the outcome of the iteration, or `None` if the iterator isn't fully consumed.
+        /// Return the scan outcome if available. See [`crate::status::Iter::outcome_mut()`] for details.
         pub fn outcome_mut(&mut self) -> Option<&mut crate::status::Outcome> {
             self.inner.out.as_mut()
         }
 
-        /// Turn the iterator into the iteration outcome, which is `None` on error or if the iteration
-        /// isn't complete.
+        /// Consume the iterator and return the scan outcome, if available as described in [`Self::outcome_mut()`].
         pub fn into_outcome(mut self) -> Option<crate::status::Outcome> {
             self.inner.out.take()
         }

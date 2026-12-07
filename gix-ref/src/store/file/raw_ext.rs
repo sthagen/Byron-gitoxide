@@ -10,6 +10,7 @@ use crate::{
     store_impl::{file, file::log},
 };
 
+#[expect(unnameable_types, reason = "sealed traits must remain unnameable")]
 pub trait Sealed {}
 impl Sealed for crate::Reference {}
 
@@ -37,6 +38,8 @@ pub trait ReferenceExt: Sealed {
     /// This is useful to learn where this reference is ultimately pointing to after following all symbolic
     /// refs and all annotated tags to the first non-tag object.
     ///
+    /// Peeling a symbolic ref uses `objects` to apply the finder's replacement settings.
+    ///
     /// Note that this method mutates `self` in place if it does not already point to a
     /// non-symbolic object.
     fn peel_to_id(&mut self, store: &file::Store, objects: &dyn gix_object::Find) -> Result<ObjectId>;
@@ -61,6 +64,15 @@ pub trait ReferenceExt: Sealed {
         store: &file::Store,
         objects: &dyn gix_object::Find,
         packed: Option<&packed::Buffer>,
+    ) -> Result<ObjectId>;
+
+    /// Like [`ReferenceExt::peel_to_id_packed()`], using `buf` as scratch space for object lookups.
+    fn peel_to_id_packed_with_buffer(
+        &mut self,
+        store: &file::Store,
+        objects: &dyn gix_object::Find,
+        packed: Option<&packed::Buffer>,
+        buf: &mut Vec<u8>,
     ) -> Result<ObjectId>;
 
     /// Like [`ReferenceExt::follow()`], but follows all symbolic references while gracefully handling loops,
@@ -129,21 +141,34 @@ impl ReferenceExt for Reference {
         objects: &dyn gix_object::Find,
         packed: Option<&packed::Buffer>,
     ) -> Result<ObjectId> {
+        self.peel_to_id_packed_with_buffer(store, objects, packed, &mut Vec::new())
+    }
+
+    fn peel_to_id_packed_with_buffer(
+        &mut self,
+        store: &file::Store,
+        objects: &dyn gix_object::Find,
+        packed: Option<&packed::Buffer>,
+        buf: &mut Vec<u8>,
+    ) -> Result<ObjectId> {
         match self.peeled {
             Some(peeled) => {
                 self.target = Target::Object(peeled.to_owned());
                 Ok(peeled)
             }
             None => {
-                let mut object_id = self.follow_to_object_packed(store, packed)?;
-                let mut buf = Vec::new();
+                let resolved = self.follow_to_object_packed(store, packed);
+                // The packed peel may reflect different object replacements.
+                self.peeled = None;
+                let mut object_id = resolved?;
+                buf.clear();
                 let peeled_id = loop {
                     let gix_object::Data {
                         kind,
                         data,
                         object_hash: hash_kind,
                     } = objects
-                        .try_find(&object_id, &mut buf)
+                        .try_find(&object_id, buf)
                         .or_raise(|| {
                             Message::new("Could not peel reference to an object")
                                 .with("object_id", object_id.to_string())

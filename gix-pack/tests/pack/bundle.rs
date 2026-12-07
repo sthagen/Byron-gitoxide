@@ -33,6 +33,7 @@ mod locate {
 
                 let mut buf = Vec::new();
                 for entry in bundle.index.iter() {
+                    let entry = entry?;
                     let (obj, _location) = bundle
                         .find(
                             &entry.oid,
@@ -92,7 +93,6 @@ mod write_to_directory {
         fs,
         io::{Cursor, Write},
         path::Path,
-        sync::atomic::AtomicBool,
     };
 
     use gix_odb::pack;
@@ -107,6 +107,7 @@ mod write_to_directory {
                 index_version: pack::index::Version::V2,
                 index_hash: gix_hash::ObjectId::from_hex(b"544a7204a55f6e9cacccf8f6e191ea8f83575de3")?,
                 data_hash: gix_hash::ObjectId::from_hex(b"0f3ea84cd1bba10c2a03d736a460635082833e59")?,
+                pack_size: fs::metadata(fixture_path(SMALL_PACK))?.len(),
                 num_objects: 42,
             },
             pack_version: pack::data::Version::V2,
@@ -158,6 +159,342 @@ mod write_to_directory {
         Ok(())
     }
 
+    #[test]
+    fn size_limits_abort_pack_ingestion() -> gix_testtools::TestResult {
+        let input = fs::read(fixture_path(SMALL_PACK))?;
+        for iteration_mode in [pack::data::input::Mode::Verify, pack::data::input::Mode::Restore] {
+            let err = pack::Bundle::write_to_directory(
+                &mut Cursor::new(&input),
+                None,
+                &mut progress::Discard,
+                &|| false,
+                None::<gix_object::find::Never>,
+                gix_hash::Kind::Sha1,
+                pack::bundle::write::Options {
+                    iteration_mode,
+                    decode_limits: pack::data::DecodeLimits {
+                        max_entry_bytes: Some(0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect_err("the pack contains nonempty entries");
+            assert_eq!(
+                err.dominant_class(),
+                Some(gix_error::Class::ResourceExhaustion(
+                    gix_error::ResourceExhaustionKind::AllocationLimit
+                )),
+                "{iteration_mode:?} reports the limit to the caller"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn immutable_bundle_permissions_match_git_after_umask() -> gix_testtools::TestResult {
+        use std::os::unix::fs::PermissionsExt;
+
+        for mask in [0o022, 0o077] {
+            if !gix_testtools::run_with_umask(mask)? {
+                continue;
+            }
+            for (setting, permissions) in [
+                ("false", gix_fs::SharedPermissions::Umask),
+                ("group", gix_fs::SharedPermissions::Group),
+                ("all", gix_fs::SharedPermissions::Everybody),
+                ("0640", gix_fs::SharedPermissions::Explicit(0o640)),
+            ] {
+                let git_pack_dir = gix_testtools::scripted_fixture_read_only_with_args(
+                    "make_shared_repository_pack.sh",
+                    [format!("{mask:04o}"), setting.into(), SMALL_PACK.into()],
+                )?
+                .join("git/objects/pack");
+                let dir = TempDir::new()?;
+                for eager in [false, true] {
+                    let actual_dir = dir.path().join(format!("actual-{eager}"));
+                    let options = pack::bundle::write::Options {
+                        thread_limit: Some(1),
+                        shared_repository_permissions: permissions,
+                        ..Default::default()
+                    };
+                    let input = fs::read(fixture_path(SMALL_PACK))?;
+                    let outcome = if eager {
+                        pack::Bundle::write_to_directory_eagerly(
+                            Box::new(Cursor::new(input)),
+                            None,
+                            Some(actual_dir.clone()),
+                            &mut progress::Discard,
+                            || false,
+                            None::<gix_object::find::Never>,
+                            gix_hash::Kind::Sha1,
+                            options,
+                        )?
+                    } else {
+                        pack::Bundle::write_to_directory(
+                            &mut Cursor::new(input),
+                            Some(&actual_dir),
+                            &mut progress::Discard,
+                            &|| false,
+                            None::<gix_object::find::Never>,
+                            gix_hash::Kind::Sha1,
+                            options,
+                        )?
+                    };
+                    let actual = outcome.data_path.as_ref().expect("the pack contains objects");
+                    let expected = git_pack_dir.join(actual.file_name().expect("pack filename"));
+                    assert_eq!(
+                        fs::metadata(&actual_dir)?.permissions().mode() & 0o7777,
+                        fs::metadata(&git_pack_dir)?.permissions().mode() & 0o7777,
+                        "shared={setting}, umask={mask:o}, eager={eager}: newly created pack directories follow Git"
+                    );
+                    for extension in ["pack", "idx", "keep"] {
+                        assert_eq!(
+                            fs::metadata(actual.with_extension(extension))?.permissions().mode() & 0o7777,
+                            fs::metadata(expected.with_extension(extension))?.permissions().mode() & 0o7777,
+                            "shared={setting}, umask={mask:o}, eager={eager}: {extension} permissions follow Git"
+                        );
+                    }
+                    assert!(
+                        outcome.to_bundle().transpose()?.is_some(),
+                        "the published pack and index can be opened"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_existing_keep_marker_is_preserved_and_not_owned_by_the_receiver() -> Result {
+        let dir = TempDir::new()?;
+        let original = write_pack(Some(&dir), SMALL_PACK)?;
+        let keep_path = original.keep_path.expect("new packs are protected");
+        fs::remove_file(original.data_path.expect("nonempty pack"))?;
+        fs::remove_file(original.index_path.expect("index was written"))?;
+        fs::write(&keep_path, b"another operation")?;
+        let received = write_pack(Some(&dir), SMALL_PACK)?;
+        assert_eq!(
+            received.keep_path, None,
+            "the caller must not remove another operation's marker"
+        );
+        assert_eq!(
+            fs::read(&keep_path)?,
+            b"another operation",
+            "existing keep markers are not truncated"
+        );
+        assert!(
+            received.to_bundle().transpose()?.is_some(),
+            "receiving the pack still succeeds"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_prepared_pack_stays_protected_until_the_publication_guard_is_dropped() -> gix_testtools::TestResult {
+        let dir = TempDir::new()?;
+        let mut prepared = prepare_pack(dir.path())?;
+        let expected = expected_outcome()?.index;
+        assert_eq!(
+            prepared.index(),
+            &expected,
+            "preparation indexes the same pack as direct writing"
+        );
+        prepared.with_bundle(|bundle| {
+            assert_eq!(bundle.index.num_objects(), 42, "the staged index is readable");
+            assert_eq!(
+                bundle.pack.checksum(),
+                expected.data_hash,
+                "the staged pack is readable"
+            );
+            let entry = bundle.index.iter().next().expect("the staged index contains objects")?;
+            let mut buffer = Vec::new();
+            let (object, _) = bundle
+                .find(
+                    &entry.oid,
+                    &mut buffer,
+                    &mut gix_zlib::Inflate::default(),
+                    &mut pack::cache::Never,
+                )?
+                .expect("the bundle can look up the object before publication");
+            object.verify_checksum(&entry.oid)?;
+            Ok(())
+        })?;
+
+        let pack_path = dir.path().join(format!("pack-{}.pack", expected.data_hash.to_hex()));
+        let index_path = pack_path.with_extension("idx");
+        let keep_path = pack_path.with_extension("keep");
+        assert!(
+            !pack_path.exists() && !index_path.exists() && !keep_path.exists(),
+            "preparation stays outside the published pack namespace"
+        );
+
+        let published = prepared.publish()?;
+        assert_eq!(
+            published.data_path(),
+            pack_path,
+            "publication installs the pack under its content hash"
+        );
+        let bundle = pack::Bundle::at(&index_path, gix_hash::Kind::Sha1)?;
+        assert_eq!(
+            bundle.index.index_checksum(),
+            expected.index_hash,
+            "publication installs the prepared index"
+        );
+        drop(bundle);
+        assert!(keep_path.is_file(), "the guard keeps the pack protected");
+        drop(published);
+        assert!(!keep_path.exists(), "dropping the guard releases the marker");
+        assert!(
+            pack_path.is_file() && index_path.is_file(),
+            "releasing the marker leaves the published bundle in place"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_prepared_pack_aborts_on_keep_contention() -> gix_testtools::TestResult {
+        let dir = TempDir::new()?;
+        let prepared = prepare_pack(dir.path())?;
+        let data_path = dir
+            .path()
+            .join(format!("pack-{}.pack", prepared.index().data_hash.to_hex()));
+        let keep_path = data_path.with_extension("keep");
+        fs::write(&keep_path, b"another operation")?;
+
+        let err = prepared
+            .publish()
+            .expect_err("publication requires its own keep marker");
+        assert_eq!(
+            err.downcast_any_ref::<std::io::Error>().map(std::io::Error::kind),
+            Some(std::io::ErrorKind::AlreadyExists),
+            "callers can detect contention"
+        );
+        assert_eq!(
+            fs::read(&keep_path)?,
+            b"another operation",
+            "the other operation keeps its marker"
+        );
+        assert_eq!(
+            fs::read_dir(dir.path())?.count(),
+            1,
+            "contention leaves only the original marker"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_a_prepared_pack_discards_its_files() -> gix_testtools::TestResult {
+        let dir = TempDir::new()?;
+        let prepared = prepare_pack(dir.path())?;
+        drop(prepared);
+        assert_eq!(
+            fs::read_dir(dir.path())?.count(),
+            0,
+            "cancellation discards the staged pack and index"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_prepared_pack_can_be_retried_after_index_installation_fails() -> gix_testtools::TestResult {
+        let dir = TempDir::new()?;
+        let prepared = prepare_pack(dir.path())?;
+        let data_path = dir
+            .path()
+            .join(format!("pack-{}.pack", prepared.index().data_hash.to_hex()));
+        let index_path = data_path.with_extension("idx");
+        let keep_path = data_path.with_extension("keep");
+        fs::create_dir(&index_path)?;
+
+        prepared
+            .publish()
+            .expect_err("a directory prevents installing the index");
+        assert!(
+            data_path.is_file(),
+            "a pack installed before the failure remains available for retry"
+        );
+        assert!(
+            !keep_path.exists(),
+            "failure releases the marker acquired for publication"
+        );
+        assert_eq!(
+            fs::read_dir(dir.path())?.count(),
+            2,
+            "failure discards the temporary files"
+        );
+
+        fs::remove_dir(&index_path)?;
+        let published = prepare_pack(dir.path())?.publish()?;
+        assert!(
+            index_path.is_file() && keep_path.is_file(),
+            "retry installs the missing index under a new marker"
+        );
+        drop(published);
+        Ok(())
+    }
+
+    #[test]
+    fn preparation_keeps_only_the_verified_pack_bytes() -> gix_testtools::TestResult {
+        let bytes = fs::read(fixture_path(SMALL_PACK))?;
+        let mut input = bytes.clone();
+        input.extend_from_slice(b"read-ahead bytes");
+        let dir = TempDir::new()?;
+        let prepared = prepare_input(dir.path(), &mut Cursor::new(input))?.expect("the fixture pack contains objects");
+        let published = prepared.publish()?;
+        assert_eq!(
+            fs::read(published.data_path())?,
+            bytes,
+            "publication ends at the verified trailer"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preparation_verifies_empty_packs() -> gix_testtools::TestResult {
+        let dir = TempDir::new()?;
+        let header = pack::data::header::encode(pack::data::Version::V2, 0);
+        let mut hasher = gix_hash::hasher(gix_hash::Kind::Sha1);
+        hasher.update(&header);
+        let mut input = header.to_vec();
+        input.extend_from_slice(hasher.try_finalize()?.as_slice());
+        assert!(
+            prepare_input(dir.path(), &mut Cursor::new(&input))?.is_none(),
+            "a valid empty pack has nothing to publish"
+        );
+        assert!(
+            prepare_input(dir.path(), &mut Cursor::new(header)).is_err(),
+            "even an empty pack requires a checksum trailer"
+        );
+        assert_eq!(
+            fs::read_dir(dir.path())?.count(),
+            0,
+            "empty and invalid packs leave no files"
+        );
+        Ok(())
+    }
+
+    fn prepare_pack(directory: &Path) -> gix_testtools::TestResult<pack::bundle::write::Prepared> {
+        let mut input = std::io::BufReader::new(fs::File::open(fixture_path(SMALL_PACK))?);
+        Ok(prepare_input(directory, &mut input)?.expect("the fixture pack contains objects"))
+    }
+
+    fn prepare_input(
+        directory: &Path,
+        input: &mut dyn std::io::BufRead,
+    ) -> gix_error::Result<Option<pack::bundle::write::Prepared>> {
+        pack::Bundle::prepare_to_directory(
+            input,
+            directory,
+            &mut progress::Discard,
+            &|| false,
+            None::<gix_object::find::Never>,
+            gix_hash::Kind::Sha1,
+            Default::default(),
+        )
+    }
+
     /// A forward reference is a `REF_DELTA` stored before the object named as its base.
     /// Unlike `OFS_DELTA`, its object ID can name an object at any position in the pack.
     ///
@@ -179,15 +516,16 @@ mod write_to_directory {
                         &mut input,
                         Some(dir.as_ref()),
                         &mut progress::Discard,
-                        &AtomicBool::new(false),
+                        &|| false,
                         lookup,
                         object_hash,
                         pack::bundle::write::Options {
                             thread_limit: None,
                             iteration_mode: pack::data::input::Mode::Verify,
                             index_version: pack::index::Version::V2,
-                            alloc_limit_bytes: None,
                             compression: gix_zlib::Compression::BEST_SPEED,
+                            shared_repository_permissions: gix_fs::SharedPermissions::Umask,
+                            decode_limits: Default::default(),
                         },
                     )?;
                     assert_eq!(
@@ -233,7 +571,7 @@ mod write_to_directory {
             &mut Cursor::new(pack_data),
             Some(TempDir::new()?.as_ref()),
             &mut progress::Discard,
-            &AtomicBool::new(false),
+            &|| false,
             Some(gix_object::find::Never),
             object_hash,
             pack::bundle::write::Options {
@@ -246,6 +584,53 @@ mod write_to_directory {
             pack::data::Version::V3,
             "the rewritten pack preserves its supported input version"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rewriting_a_pack_checks_for_cancellation_while_hashing() -> gix_error::TestResult {
+        use std::{
+            io,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+
+        let object_hash = crate::object_hash();
+        let pack_data = ref_delta_pack(object_hash, &[b"A", b"B"], pack::data::Version::V2)?;
+        for eager in [false, true] {
+            let mut input = Cursor::new(pack_data.clone());
+            let read_started = AtomicBool::new(false);
+            // The small pack fits in one read. Cancel at the first check after that read.
+            let should_interrupt = move || read_started.swap(true, Ordering::Relaxed);
+            let result = if eager {
+                pack::Bundle::write_to_directory_eagerly(
+                    Box::new(input),
+                    None,
+                    None::<&Path>,
+                    &mut progress::Discard,
+                    should_interrupt,
+                    Some(gix_object::find::Never),
+                    object_hash,
+                    Default::default(),
+                )
+            } else {
+                pack::Bundle::write_to_directory(
+                    &mut input,
+                    None,
+                    &mut progress::Discard,
+                    &should_interrupt,
+                    Some(gix_object::find::Never),
+                    object_hash,
+                    Default::default(),
+                )
+            };
+            let err = result.expect_err("cancelling while hashing prevents indexing the pack");
+            assert!(err.is_cancelled(), "cancellation keeps its classification");
+            assert_eq!(
+                err.downcast_any_ref::<io::Error>().map(io::Error::kind),
+                Some(io::ErrorKind::Interrupted),
+                "eager={eager}: cancellation comes from hashing the rewritten pack"
+            );
+        }
         Ok(())
     }
 
@@ -265,15 +650,16 @@ mod write_to_directory {
             &mut Cursor::new(pack_data),
             None,
             &mut progress::Discard,
-            &AtomicBool::new(false),
+            &|| false,
             None::<gix_object::find::Never>,
             object_hash,
             pack::bundle::write::Options {
                 thread_limit: None,
                 iteration_mode: pack::data::input::Mode::Verify,
                 index_version: pack::index::Version::V2,
-                alloc_limit_bytes: None,
                 compression: gix_zlib::Compression::BEST_SPEED,
+                shared_repository_permissions: gix_fs::SharedPermissions::Umask,
+                decode_limits: Default::default(),
             },
         )
         .expect_err("a ref-delta without an in-pack or external base cannot be indexed");
@@ -283,30 +669,104 @@ mod write_to_directory {
     }
 
     #[test]
-    fn respects_alloc_limit_bytes() -> gix_testtools::TestResult {
-        let pack_file = fs::File::open(fixture_path(SMALL_PACK))?;
-        static SHOULD_INTERRUPT: AtomicBool = AtomicBool::new(false);
+    fn many_small_objects_can_be_indexed_and_traversed() -> gix_testtools::TestResult {
+        let object_hash = gix_hash::Kind::Sha1;
+        let num_objects = 5102u32;
+        let mut pack_data = pack::data::header::encode(pack::data::Version::V2, num_objects).to_vec();
+        for index in 0..num_objects {
+            let blob = index.to_le_bytes();
+            pack::data::entry::Header::Blob.write_to(blob.len() as u64, &mut pack_data)?;
+            pack_data.extend(deflate(&blob)?);
+        }
+        let mut hasher = gix_hash::hasher(object_hash);
+        hasher.update(&pack_data);
+        pack_data.extend_from_slice(hasher.try_finalize()?.as_slice());
 
-        let prevent_allocation = Some(0);
-        let err = pack::Bundle::write_to_directory_eagerly(
-            Box::new(pack_file),
-            None,
-            None::<&Path>,
+        let directory = TempDir::new()?;
+        let outcome = pack::Bundle::write_to_directory(
+            &mut Cursor::new(pack_data),
+            Some(directory.path()),
             &mut progress::Discard,
-            &SHOULD_INTERRUPT,
+            &|| false,
             None::<gix_object::find::Never>,
-            gix_hash::Kind::Sha1,
-            pack::bundle::write::Options {
-                thread_limit: None,
-                iteration_mode: pack::data::input::Mode::Verify,
-                index_version: pack::index::Version::V2,
-                alloc_limit_bytes: prevent_allocation,
-                compression: gix_zlib::Compression::BEST_SPEED,
-            },
-        )
-        .expect_err("a zero allocation limit rejects non-empty delta-tree storage");
+            object_hash,
+            pack::bundle::write::Options { ..Default::default() },
+        )?;
+        assert_eq!(outcome.index.num_objects, num_objects, "all small blobs are indexed");
+        let bundle = outcome.to_bundle().expect("the index was written to the directory")?;
+        for traversal in [
+            pack::index::traverse::Algorithm::Lookup,
+            pack::index::traverse::Algorithm::DeltaTreeLookup,
+        ] {
+            let outcome = bundle.index.traverse(
+                &bundle.pack,
+                &mut progress::Discard,
+                &|| false,
+                |_, bytes, _, _| {
+                    assert_eq!(bytes.len(), 4, "every decoded blob retains its contents");
+                    Ok(())
+                },
+                pack::index::traverse::Options {
+                    traversal,
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(
+                outcome.statistics.num_blobs, num_objects,
+                "both algorithms visit all blobs"
+            );
+        }
+        Ok(())
+    }
 
-        insta::assert_debug_snapshot!(err, "bundle writing must forward its allocation limit to index writing", @"The pack delta tree is too large to fit in memory");
+    #[test]
+    fn eager_write_completes_thin_packs() -> gix_testtools::TestResult {
+        use gix_object::Write as _;
+        use pack::data::header;
+
+        let object_hash = crate::object_hash();
+        let fixture = crate::scripted_fixture_read_only("make_thin_pack.sh")?;
+        let input = fs::read(fixture.join("thin.pack"))?;
+        let (_, num_objects) = header::decode(input.first_chunk().expect("the thin pack has a header"))?;
+        assert_eq!(num_objects, 3, "only the tip commit, tree, and delta are sent");
+        let lookup = gix_odb::memory::Proxy::new(gix_object::find::Never, object_hash);
+        lookup.write_buf(gix_object::Kind::Blob, &fs::read(fixture.join("base"))?)?;
+
+        let dir = TempDir::new()?;
+        let outcome = pack::Bundle::write_to_directory_eagerly(
+            Box::new(Cursor::new(input)),
+            None,
+            Some(dir.path()),
+            &mut progress::Discard,
+            || false,
+            Some(lookup),
+            object_hash,
+            Default::default(),
+        )?;
+        assert_eq!(
+            outcome.index.num_objects,
+            num_objects + 1,
+            "the missing base is included"
+        );
+        let bundle = outcome
+            .to_bundle()
+            .expect("the completed pack and index were written")?;
+        bundle.verify_integrity(&mut progress::Discard, &|| false, Default::default())?;
+
+        // Git appends the base; Gitoxide inserts it before the delta, so only the object IDs must match.
+        let git_index = pack::index::File::at(fixture.join("completed.idx"), object_hash)?;
+        assert_eq!(
+            bundle.index.num_objects(),
+            git_index.num_objects(),
+            "both indexes cover the same number of objects"
+        );
+        for i in 0..git_index.num_objects() {
+            assert_eq!(
+                bundle.index.oid_at_index(i),
+                git_index.oid_at_index(i),
+                "both indexes identify the same object at entry {i}"
+            );
+        }
         Ok(())
     }
 
@@ -316,21 +776,21 @@ mod write_to_directory {
 
     fn write_pack(directory: Option<impl AsRef<Path>>, pack_file: &str) -> Result<pack::bundle::write::Outcome> {
         let pack_file = fs::File::open(fixture_path(pack_file))?;
-        static SHOULD_INTERRUPT: AtomicBool = AtomicBool::new(false);
         Ok(pack::Bundle::write_to_directory_eagerly(
             Box::new(pack_file),
             None,
             directory,
             &mut progress::Discard,
-            &SHOULD_INTERRUPT,
+            || false,
             None::<gix_object::find::Never>,
             gix_hash::Kind::Sha1,
             pack::bundle::write::Options {
                 thread_limit: None,
                 iteration_mode: pack::data::input::Mode::Verify,
                 index_version: pack::index::Version::V2,
-                alloc_limit_bytes: None,
                 compression: gix_zlib::Compression::BEST_SPEED,
+                shared_repository_permissions: gix_fs::SharedPermissions::Umask,
+                decode_limits: Default::default(),
             },
         )?)
     }

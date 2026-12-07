@@ -31,16 +31,30 @@ impl File {
     /// - `hasconfig:remote.*.url` will not prevent itself to include files with `[remote "name"]\nurl = x` values, but it also
     ///   won't match them, i.e. one cannot include something that will cause the condition to match or to always be true.
     pub fn resolve_includes(&mut self, options: init::Options<'_>) -> Result {
+        self.resolve_includes_with_observer(options, |_| {})
+    }
+
+    /// Like [`resolve_includes()`][Self::resolve_includes()], calling `observe` with each resolved include path before
+    /// checking whether the file exists or reading it.
+    ///
+    /// This also reports missing and empty files, which lets callers observe dependencies that are not represented by
+    /// configuration sections. Only active conditional includes are reported. Paths that cannot be resolved with
+    /// `options` are not reported, and root configuration paths are the caller's responsibility.
+    pub fn resolve_includes_with_observer(
+        &mut self,
+        options: init::Options<'_>,
+        mut observe: impl FnMut(&Path),
+    ) -> Result {
         if options.includes.max_depth == 0 {
             return Ok(());
         }
         let mut buf = Vec::new();
-        resolve(self, &mut buf, options)
+        resolve_includes_recursive(None, self, 0, &mut buf, options, &mut observe)
     }
 }
 
 pub(crate) fn resolve(config: &mut File, buf: &mut Vec<u8>, options: init::Options<'_>) -> Result {
-    resolve_includes_recursive(None, config, 0, buf, options)
+    resolve_includes_recursive(None, config, 0, buf, options, &mut |_| {})
 }
 
 fn resolve_includes_recursive(
@@ -49,6 +63,7 @@ fn resolve_includes_recursive(
     depth: u8,
     buf: &mut Vec<u8>,
     options: init::Options<'_>,
+    observe: &mut dyn FnMut(&Path),
 ) -> Result {
     if depth == options.includes.max_depth {
         return if options.includes.err_on_max_depth_exceeded {
@@ -67,9 +82,9 @@ fn resolve_includes_recursive(
         let backing = &target_config.backing;
         let header_name = header.name.as_bstr_in(backing);
         let mut paths = None;
-        if header_name == "include" && header.subsection_name.is_none() {
-            paths = Some(gather_paths(section, id, backing));
-        } else if header_name == "includeIf"
+        if header_name.eq_ignore_ascii_case(b"include") && header.subsection_name.is_none() {
+            paths = Some(gather_paths(section, backing));
+        } else if header_name.eq_ignore_ascii_case(b"includeIf")
             && let Some(condition) = &header.subsection_name
         {
             let target_config_path = section.meta.path.as_deref();
@@ -79,30 +94,34 @@ fn resolve_includes_recursive(
                 search_config.unwrap_or(target_config),
                 options.includes,
             )? {
-                paths = Some(gather_paths(section, id, backing));
+                paths = Some(gather_paths(section, backing));
             }
         }
         if let Some(paths) = paths {
-            insert_includes_recursively(paths, target_config, depth, options, buf)?;
+            insert_includes_recursively(id, paths, target_config, depth, options, buf, observe)?;
         }
     }
     Ok(())
 }
 
 fn insert_includes_recursively(
-    section_ids_and_include_paths: Vec<(SectionId, crate::Path)>,
+    section_id: SectionId,
+    include_paths: Vec<crate::Path>,
     target_config: &mut File,
     depth: u8,
     options: init::Options<'_>,
     buf: &mut Vec<u8>,
+    observe: &mut dyn FnMut(&Path),
 ) -> Result {
-    for (section_id, config_path) in section_ids_and_include_paths {
-        let meta = OwnShared::clone(&target_config.sections[&section_id].meta);
+    let meta = OwnShared::clone(&target_config.sections[&section_id].meta);
+    let mut insert_after = Some(section_id);
+    for config_path in include_paths {
         let target_config_path = meta.path.as_deref();
         let config_path = match resolve_path(config_path, target_config_path, options.includes)? {
             Some(p) => p,
             None => continue,
         };
+        observe(&config_path);
         if !config_path.is_file() {
             continue;
         }
@@ -131,21 +150,28 @@ fn insert_includes_recursively(
 
         let mut include_config = File::from_bytes_owned(buf, config_meta, no_follow_options)
             .or_raise(|| message("Could not parse included configuration file"))?;
-        resolve_includes_recursive(Some(target_config), &mut include_config, depth + 1, buf, options)?;
+        resolve_includes_recursive(
+            Some(target_config),
+            &mut include_config,
+            depth + 1,
+            buf,
+            options,
+            observe,
+        )?;
 
-        target_config
-            .append_or_insert(include_config, Some(section_id))
+        insert_after = target_config
+            .append_or_insert(include_config, insert_after)
             .or_raise(|| message("Could not append included configuration"))?;
     }
     Ok(())
 }
 
-fn gather_paths(section: &file::SectionData, id: SectionId, backing: &[u8]) -> Vec<(SectionId, crate::Path)> {
+fn gather_paths(section: &file::SectionData, backing: &[u8]) -> Vec<crate::Path> {
     section
         .body
         .values_in(backing, "path")
         .into_iter()
-        .map(|path| (id, crate::Path::from(path)))
+        .map(crate::Path::from)
         .collect()
 }
 

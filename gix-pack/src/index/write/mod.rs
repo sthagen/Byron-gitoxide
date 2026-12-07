@@ -1,6 +1,7 @@
 use gix_error::Result;
 
 pub(crate) struct TreeEntry {
+    /// Null during construction; successful delta traversal computes every ID before sorting or writing.
     pub id: gix_hash::ObjectId,
     pub crc32: u32,
 }
@@ -16,6 +17,12 @@ pub struct Outcome {
 
     /// The hash of the '.pack' file, also found in its trailing bytes
     pub data_hash: gix_hash::ObjectId,
+    /// The size of the indexed pack in bytes, including its header and trailer.
+    ///
+    /// For an unchanged pack, this counts the streamed bytes from the start of the pack through its trailer,
+    /// excluding any bytes read ahead past the trailer. If a thin pack is completed, this measures the
+    /// rewritten pack, including any inserted bases, rather than the original input.
+    pub pack_size: u64,
     /// The amount of objects that were verified, always the amount of objects in the pack.
     pub num_objects: u32,
 }
@@ -55,7 +62,7 @@ impl From<ProgressId> for gix_utils::progress::Id {
 
 pub(super) mod function {
     use gix_error::{Result, message, validation};
-    use std::{io, sync::atomic::AtomicBool};
+    use std::io;
 
     use gix_error::{OptionExt, ResultExt, bail};
     use gix_utils::progress::{self, Count, Progress, prodash::DynNestedProgress};
@@ -84,10 +91,9 @@ pub(super) mod function {
     /// * `root_progress` is the top-level progress to stay informed about the progress of this potentially long-running
     ///   computation.
     /// * `object_hash` defines what kind of object hash we write into the index file.
-    /// * `alloc_limit_bytes` limits the maximum size of individual allocations for the delta tree and while resolving pack
-    ///   entries to compute object ids. `None` means no limit is applied.
     /// * `pack_version` is the version of the underlying pack for which `entries` are read. It's used in case none of these objects are provided
     ///   to compute a pack-hash.
+    /// * `decode_limits` bounds inflated pack entries and the workspace for each delta-tree task during indexing.
     ///
     /// # Remarks
     ///
@@ -103,10 +109,10 @@ pub(super) mod function {
         thread_limit: Option<usize>,
         root_progress: &mut dyn DynNestedProgress,
         out: &mut dyn io::Write,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
         object_hash: gix_hash::Kind,
-        alloc_limit_bytes: Option<usize>,
         pack_version: crate::data::Version,
+        decode_limits: crate::data::DecodeLimits,
     ) -> Result<Outcome>
     where
         F: FnOnce() -> io::Result<(F2, R)>,
@@ -124,7 +130,8 @@ pub(super) mod function {
         let mut last_seen_trailer = None;
         let (anticipated_num_objects, upper_bound) = entries.size_hint();
         let worst_case_num_objects_after_thin_pack_resolution = upper_bound.unwrap_or(anticipated_num_objects);
-        let mut tree = Tree::with_capacity(worst_case_num_objects_after_thin_pack_resolution, alloc_limit_bytes)?;
+        let mut tree =
+            Tree::with_capacity(worst_case_num_objects_after_thin_pack_resolution)?.with_decode_limits(decode_limits);
         let indexing_start = std::time::Instant::now();
 
         root_progress.init(Some(4), progress::steps());
@@ -229,7 +236,6 @@ pub(super) mod function {
                     thread_limit,
                     should_interrupt,
                     object_hash,
-                    alloc_limit_bytes,
                 },
             )?;
             root_progress.inc();
@@ -273,10 +279,12 @@ pub(super) mod function {
             progress::count("objects").expect("unit always set"),
             progress::MessageLevel::Success,
         );
+        let pack_size = pack_entries_end.max(crate::data::header::SIZE as u64) + object_hash.len_in_bytes() as u64;
         Ok(Outcome {
             index_version: version,
             index_hash,
             data_hash: pack_hash,
+            pack_size,
             num_objects,
         })
     }

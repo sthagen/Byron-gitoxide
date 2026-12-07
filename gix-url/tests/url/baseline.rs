@@ -41,6 +41,151 @@ fn parse_remote_helpers_like_git() -> gix_testtools::TestResult {
 }
 
 #[test]
+fn bracketed_scp_deviations_from_git() -> gix_testtools::TestResult {
+    use std::fmt::Write;
+
+    let base = gix_testtools::scripted_fixture_read_only("make_baseline.sh")?;
+    let baseline = std::fs::read_to_string(base.join("git-baseline.scp-deviations"))?.replace("\r\n", "\n");
+    let mut comparison = String::new();
+    for record in baseline.trim_end().split("\n\n") {
+        let (input, git) = record
+            .split_once('\n')
+            .expect("the fixture records the URL and Git's result");
+        writeln!(comparison, "{input:?}\n{git}")?;
+        match gix_url::parse(input) {
+            Ok(url) => writeln!(comparison, "Gitoxide: {:?}, path={:?}\n", url.scheme, url.path)?,
+            Err(err) => writeln!(comparison, "Gitoxide: {err:#?}\n")?,
+        }
+    }
+    insta::assert_snapshot!(comparison.trim_end(), "Known differences in bracketed SCP and local paths", @r#"
+    "./user@[::1]"
+    Diag: url=./user@[::1]
+    Diag: protocol=file
+    Diag: hostandport=./user@[::1
+    Diag: path=]
+    Git exit: 0
+    Gitoxide: File, path="./user@[::1]"
+
+    "[::1]"
+    fatal: no path specified; see 'git help pull' for valid url syntax
+    Git exit: 128
+    Gitoxide: File, path="[::1]"
+
+    "user@[::1]:"
+    Diag: url=user@[::1]:
+    Diag: protocol=ssh
+    Diag: userandhost=user@::1
+    Diag: port=NONE
+    Diag: path=
+    Git exit: 0
+    Gitoxide: SCP-like target does not specify a path to a repository, input="user@[::1]:"
+    "#);
+    Ok(())
+}
+
+#[test]
+fn normalize_http_host_case_like_git_url_matching() -> gix_testtools::TestResult {
+    let base = gix_testtools::scripted_fixture_read_only("make_baseline.sh")?;
+    let baseline = std::fs::read(base.join("git-baseline.http-host-case"))?;
+    assert_eq!(baseline.lines().count(), 4, "Git matched every mixed-case HTTP(S) URL");
+    for line in baseline.lines() {
+        let (input, matched_url) = line
+            .split_once_str(b"\t")
+            .expect("the fixture records the input and its matched canonical URL");
+        assert_eq!(
+            gix_url::parse(input)?.to_bstring(),
+            matched_url,
+            "the parsed URL serializes to the canonical URL matched by Git: {input:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn match_urls_like_git_config() -> gix_testtools::TestResult {
+    use gix_url::matching::{Pattern, Url};
+
+    let base = gix_testtools::scripted_fixture_read_only("make_baseline.sh")?;
+    let baseline = std::fs::read(base.join("git-baseline.urlmatch"))?;
+    assert!(!baseline.is_empty(), "Git recorded URL matching results");
+    for line in baseline.lines() {
+        let mut fields = line.split(|b| *b == b'\t');
+        let pattern = fields.next().expect("the pattern is recorded").as_bstr();
+        let input = fields.next().expect("the URL is recorded").as_bstr();
+        let outcome = fields.next().expect("Git's result is recorded");
+        assert!(fields.next().is_none(), "exactly three fields were recorded");
+
+        let url = Url::parse(input)?;
+        match outcome {
+            b"matched" | b"no-match" => assert_eq!(
+                Pattern::parse(pattern)?.matches(&url),
+                outcome == b"matched",
+                "matching {pattern:?} against {input:?} should agree with Git"
+            ),
+            b"fallback" => assert!(
+                Pattern::parse(pattern).is_err(),
+                "reject the non-normalizable pattern {pattern:?} so callers can apply their own fallback"
+            ),
+            _ => panic!("unrecognized Git result: {outcome:?}"),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rank_url_matches_like_git_config() -> gix_testtools::TestResult {
+    use gix_url::matching::{Pattern, Url};
+
+    let base = gix_testtools::scripted_fixture_read_only("make_baseline.sh")?;
+    let baseline = std::fs::read(base.join("git-baseline.urlmatch-specificity"))?;
+    assert!(!baseline.is_empty(), "Git recorded URL match winners");
+    for line in baseline.lines() {
+        let mut fields = line.split(|b| *b == b'\t').map(ByteSlice::as_bstr);
+        let case = fields.next().expect("the case name is recorded");
+        let input = fields.next().expect("the URL is recorded");
+        let expected: usize = fields
+            .next()
+            .expect("Git's winning position is recorded")
+            .to_str()?
+            .parse()?;
+        let url = Url::parse(input)?;
+        let mut best = None;
+        for (index, pattern) in fields.enumerate() {
+            let score = if pattern == "-" {
+                None // Unscoped entries apply, but rank below any scoped match.
+            } else {
+                let Some(score) = Pattern::parse(pattern)?.match_score(&url) else {
+                    continue;
+                };
+                Some(score)
+            };
+            if best.is_none_or(|(_, previous)| score >= previous) {
+                best = Some((index, score));
+            }
+        }
+        assert_eq!(
+            best.map(|(index, _)| index),
+            Some(expected),
+            "the best match for {input:?} in {case:?} should agree with Git"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn matching_urls_require_literal_unescaped_hosts() {
+    use gix_url::matching::Url;
+
+    for input in [
+        "https://ex%61mple.test/repo",
+        "https://ex+ample.test/repo",
+        "https://*.test/repo",
+    ] {
+        assert!(Url::parse(input).is_err(), "not a literal host: {input:?}");
+    }
+}
+
+#[test]
 fn parse_and_compare_baseline_urls() {
     let mut passed = 0;
     let mut failed = 0;
@@ -131,9 +276,18 @@ fn assert_urls_equal(expected: &baseline::GitDiagUrl<'_>, actual: &gix_url::Url)
                         actual_user_and_host.push_str(user);
                         actual_user_and_host.push('@');
                     }
-                    actual_user_and_host.push_str(actual.host().unwrap());
+                    // Git's --diag-url reports the SSH command destination without IPv6 brackets,
+                    // whereas the stored URL host retains them for lossless serialization.
+                    actual_user_and_host.push_str(
+                        actual
+                            .host_unbracketed()
+                            .expect("SSH command destinations include a host"),
+                    );
 
-                    assert_eq!(actual_user_and_host, expected_user_and_host);
+                    assert_eq!(
+                        actual_user_and_host, expected_user_and_host,
+                        "the bare SSH command destination matches Git's diagnostic"
+                    );
                 }
                 None => {
                     assert!(actual.host().is_none());

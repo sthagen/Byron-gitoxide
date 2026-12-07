@@ -1,18 +1,18 @@
 use gix_error::{Error, Result};
 use std::{fs, io};
 
-use gix_error::{ErrorExt, ResultExt, bail, message};
+use gix_error::{Class, ErrorExt, ResourceExhaustionKind, ResultExt, bail, message};
 use gix_hash::{Hasher, ObjectId};
-use gix_zlib::Decompress;
+use gix_zlib::stream::inflate;
 
-use crate::data::input;
+use crate::data::{DecodeLimits, input};
 
 /// An iterator over [`Entries`][input::Entry] in a byte stream.
 ///
 /// The iterator used as part of [`Bundle::write_to_directory(…)`][crate::Bundle::write_to_directory()].
 pub struct BytesToEntriesIter<BR> {
     read: BR,
-    decompressor: Decompress,
+    measure: inflate::Measure,
     offset: u64,
     had_error: bool,
     version: crate::data::Version,
@@ -23,6 +23,7 @@ pub struct BytesToEntriesIter<BR> {
     compressed_buf: Option<Vec<u8>>,
     hash_len: usize,
     object_hash: gix_hash::Kind,
+    decode_limits: DecodeLimits,
 }
 
 /// Access
@@ -35,6 +36,12 @@ impl<BR> BytesToEntriesIter<BR> {
     /// The kind of iteration
     pub fn mode(&self) -> input::Mode {
         self.mode
+    }
+
+    /// Set the inflated sizes allowed by the entry headers read from this stream.
+    pub fn with_decode_limits(mut self, limits: DecodeLimits) -> Self {
+        self.decode_limits = limits;
+        self
     }
 }
 
@@ -57,9 +64,9 @@ where
         read.read_exact(&mut header_data).map_err(io_error)?;
 
         let (version, num_objects) = crate::data::header::decode(&header_data)?;
-        Ok(BytesToEntriesIter {
+        let mut entries = BytesToEntriesIter {
             read,
-            decompressor: Decompress::new(),
+            measure: inflate::Measure::default(),
             compressed,
             offset: crate::data::header::SIZE as u64,
             had_error: false,
@@ -74,7 +81,12 @@ where
             compressed_buf: None,
             hash_len: object_hash.len_in_bytes(),
             object_hash,
-        })
+            decode_limits: DecodeLimits::default(),
+        };
+        if num_objects == 0 && mode == input::Mode::Verify {
+            entries.try_read_trailer()?;
+        }
+        Ok(entries)
     }
 
     fn next_inner(&mut self) -> Result<input::Entry> {
@@ -95,26 +107,26 @@ where
             None => crate::data::Entry::from_read(&mut self.read, self.offset, self.hash_len),
         }
         .map_err(io_error)?;
+        self.decode_limits.check_entry(&entry)?;
 
-        // Decompress object to learn its compressed bytes
+        // Measure the entry while retaining its compressed bytes.
         let compressed_buf = self.compressed_buf.take().unwrap_or_else(|| Vec::with_capacity(4096));
-        self.decompressor.reset();
-        let mut decompressed_reader = DecompressRead {
-            inner: read_and_pass_to(
-                &mut self.read,
-                if self.compressed.keep() {
-                    // This buffer stores compressed bytes. The decompressed size is unrelated to the compressed byte
-                    // count and is declared by pack data, so using it as capacity could cause excessive allocation.
-                    // It's notable that `decompressed_size` is also untrusted.
-                    Vec::new()
-                } else {
-                    compressed_buf
-                },
-            ),
-            decompressor: &mut self.decompressor,
-        };
+        let mut compressed_reader = read_and_pass_to(
+            &mut self.read,
+            if self.compressed.keep() {
+                // This buffer stores compressed bytes. The decompressed size is unrelated to the compressed byte
+                // count and is declared by pack data, so using it as capacity could cause excessive allocation.
+                // It's notable that `decompressed_size` is also untrusted.
+                Vec::new()
+            } else {
+                compressed_buf
+            },
+        );
 
-        let bytes_copied = io::copy(&mut decompressed_reader, &mut io::sink()).map_err(io_error)?;
+        let (bytes_copied, compressed_size) = self
+            .measure
+            .read(&mut compressed_reader, Some(entry.decompressed_size))
+            .map_err(io_error)?;
         if bytes_copied != entry.decompressed_size {
             bail!(gix_error::corruption(format!(
                 "pack is incomplete: it was decompressed into {bytes_copied} bytes but {} bytes where expected.",
@@ -123,10 +135,9 @@ where
         }
 
         let pack_offset = self.offset;
-        let compressed_size = decompressed_reader.decompressor.total_in();
         self.offset += entry.header_size() as u64 + compressed_size;
 
-        let mut compressed = decompressed_reader.inner.write;
+        let mut compressed = compressed_reader.write;
         debug_assert_eq!(
             compressed_size,
             compressed.len() as u64,
@@ -220,7 +231,11 @@ where
         if self.had_error {
             self.objects_left = 0;
         }
-        if self.mode == input::Mode::Restore && self.had_error {
+        if self.mode == input::Mode::Restore
+            && result.as_ref().is_err_and(|err| {
+                err.dominant_class() != Some(Class::ResourceExhaustion(ResourceExhaustionKind::AllocationLimit))
+            })
+        {
             None
         } else {
             Some(result)
@@ -280,12 +295,13 @@ where
     /// Returns an iterator over [`Entries`][crate::data::input::Entry], without making use of the memory mapping.
     pub fn streaming_iter(&self) -> Result<BytesToEntriesIter<impl io::BufRead>> {
         let reader = io::BufReader::with_capacity(4096 * 8, fs::File::open(&self.path).map_err(io_error)?);
-        BytesToEntriesIter::new_from_header(
+        Ok(BytesToEntriesIter::new_from_header(
             reader,
             input::Mode::Verify,
             input::EntryDataMode::KeepAndCrc32,
             self.object_hash,
-        )
+        )?
+        .with_decode_limits(self.decode_limits()))
     }
 }
 
@@ -295,23 +311,6 @@ fn io_error(err: io::Error) -> Error {
 
 fn hash_io_error(err: Error) -> Error {
     err.and_raise(message("An IO operation failed while streaming an entry"))
-}
-
-/// The boxed variant is faster for what we do (moving the decompressor in and out a lot)
-pub struct DecompressRead<'a, R> {
-    /// The reader from which bytes should be decompressed.
-    pub inner: R,
-    /// The decompressor doing all the work.
-    pub decompressor: &'a mut Decompress,
-}
-
-impl<R> io::Read for DecompressRead<'_, R>
-where
-    R: io::BufRead,
-{
-    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
-        gix_zlib::stream::inflate::read(&mut self.inner, self.decompressor, into)
-    }
 }
 
 /// A utility to automatically generate a hash while writing into an inner writer.

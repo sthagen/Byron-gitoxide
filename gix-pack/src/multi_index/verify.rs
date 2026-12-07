@@ -1,13 +1,32 @@
 use gix_error::{Result, corruption, message};
-use std::{cmp::Ordering, sync::atomic::AtomicBool, time::Instant};
+use std::{cmp::Ordering, time::Instant};
 
 use gix_error::{OptionExt, bail, cancelled};
 use gix_utils::progress::{Count, DynNestedProgress, Progress};
 
-use crate::{exact_vec, index, multi_index::File};
+use crate::{data::DecodeLimits, index, multi_index::File, try_exact_vec};
 
 ///
 pub mod integrity {
+    use crate::{data::DecodeLimits, index};
+
+    /// Options for verifying a multi-index and its referenced packs.
+    #[derive(Clone)]
+    pub struct Options<F> {
+        /// How to traverse and verify each pack.
+        pub pack: index::verify::integrity::Options<F>,
+        /// Decode limits for each pack opened during verification.
+        pub decode_limits: DecodeLimits,
+    }
+
+    impl Default for Options<fn() -> crate::cache::Never> {
+        fn default() -> Self {
+            Options {
+                pack: Default::default(),
+                decode_limits: Default::default(),
+            }
+        }
+    }
 
     /// Returned by [`multi_index::File::verify_integrity()`][crate::multi_index::File::verify_integrity()].
     pub struct Outcome {
@@ -47,7 +66,7 @@ where
     pub fn verify_checksum(
         &self,
         progress: &mut dyn Progress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<gix_hash::ObjectId> {
         crate::verify::checksum_on_disk_or_mmap(
             self.path(),
@@ -65,12 +84,12 @@ where
     pub fn verify_integrity_fast(
         &self,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
     ) -> Result<gix_hash::ObjectId> {
         self.verify_integrity_inner(
             progress,
             should_interrupt,
-            false,
+            None,
             index::verify::integrity::Options::default(),
         )
         .map(|o| o.actual_index_checksum)
@@ -78,25 +97,26 @@ where
 
     /// Similar to [`crate::Bundle::verify_integrity()`] but checks all contained indices and their packs.
     ///
-    /// Note that it's considered a failure if an index doesn't have a corresponding pack.
+    /// The [decode limits][integrity::Options::decode_limits] apply to every pack opened during verification.
+    /// An index without a corresponding pack is an error.
     pub fn verify_integrity<C, F>(
         &self,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
-        options: index::verify::integrity::Options<F>,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
+        options: integrity::Options<F>,
     ) -> Result<integrity::Outcome>
     where
         C: crate::cache::DecodeEntry,
         F: Fn() -> C + Send + Clone,
     {
-        self.verify_integrity_inner(progress, should_interrupt, true, options)
+        self.verify_integrity_inner(progress, should_interrupt, Some(options.decode_limits), options.pack)
     }
 
     fn verify_integrity_inner<C, F>(
         &self,
         progress: &mut dyn DynNestedProgress,
-        should_interrupt: &AtomicBool,
-        deep_check: bool,
+        should_interrupt: &(dyn Fn() -> bool + Sync),
+        decode_limits: Option<DecodeLimits>,
         options: index::verify::integrity::Options<F>,
     ) -> Result<integrity::Outcome>
     where
@@ -132,7 +152,7 @@ where
 
         let operation_start = Instant::now();
         let mut total_objects_checked = 0;
-        let mut pack_ids_and_offsets = exact_vec(self.num_objects as usize);
+        let mut pack_ids_and_offsets = try_exact_vec(self.num_objects as usize)?;
         {
             let order_start = Instant::now();
             let mut progress = progress.add_child_with_id("checking oid order".into(), gix_utils::progress::UNKNOWN);
@@ -143,9 +163,7 @@ where
                 let rhs = self.oid_at_index(entry_index + 1);
 
                 if rhs.cmp(lhs) != Ordering::Greater {
-                    bail!(corruption(format!(
-                        "The object id at multi-index entry {entry_index} wasn't in order"
-                    )));
+                    bail!("The object id at multi-index entry {entry_index} wasn't in order".corrupted());
                 }
                 let (pack_id, _) = self.pack_id_and_pack_offset_at_index(entry_index)?;
                 pack_ids_and_offsets.push((pack_id, entry_index));
@@ -170,16 +188,17 @@ where
             progress.inc();
 
             let mut bundle = None;
-            let index;
+            let index_file;
             let index_path = parent.join(index_file_name);
-            let index = if deep_check {
+            let index = if let Some(decode_limits) = decode_limits {
                 let mut opened_bundle = crate::Bundle::at(index_path, self.object_hash)?;
-                opened_bundle.pack.alloc_limit_bytes = self.alloc_limit_bytes;
+                opened_bundle.pack = opened_bundle.pack.with_decode_limits(decode_limits);
                 bundle = Some(opened_bundle);
                 bundle.as_ref().map(|b| &b.index).expect("just set")
             } else {
-                index = Some(index::File::at(index_path, self.object_hash)?);
-                index.as_ref().expect("just set")
+                index_file = index::File::at(index_path, self.object_hash)?;
+                index_file.verify_offsets(should_interrupt)?;
+                &index_file
             };
 
             let slice_end = pack_ids_slice.partition_point(|e| e.0 == pack_id as crate::data::Id);
@@ -199,7 +218,7 @@ where
                     let entry_in_bundle_index = index.lookup(oid).ok_or_raise(|| {
                         message!("{oid} wasn't found in the index referenced in the multi-pack index").corrupted()
                     })?;
-                    let actual_pack_offset = index.pack_offset_at_index(entry_in_bundle_index);
+                    let actual_pack_offset = index.pack_offset_at_index(entry_in_bundle_index)?;
                     if actual_pack_offset != expected_pack_offset {
                         bail!(
                             "Object {oid} should be at pack-offset {expected_pack_offset} but was found at {actual_pack_offset}".corrupted()
@@ -208,7 +227,7 @@ where
                     offsets_progress.inc();
                 }
 
-                if should_interrupt.load(std::sync::atomic::Ordering::Relaxed) {
+                if should_interrupt() {
                     bail!(cancelled("Interrupted"));
                 }
                 offsets_progress.show_throughput(offset_start);

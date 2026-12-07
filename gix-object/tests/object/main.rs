@@ -1,10 +1,11 @@
-use std::{path::PathBuf, sync::atomic::AtomicBool};
+use std::path::PathBuf;
 
 use gix_hash::ObjectId;
 use gix_object::{Exists, Find, FindHeader, Write, WriteTo};
 
 mod commit;
 mod encode;
+mod identity_date;
 mod object_ref;
 mod signature_format;
 mod tag;
@@ -35,7 +36,7 @@ fn compute_stream_hash() -> gix_testtools::TestResult {
                 &mut &[][..],
                 0,
                 &mut gix_utils::progress::Discard,
-                &AtomicBool::default()
+                || false
             )?,
             gix_hash::ObjectId::empty_blob(*hk)
         );
@@ -46,7 +47,7 @@ fn compute_stream_hash() -> gix_testtools::TestResult {
                 &mut &[][..],
                 0,
                 &mut gix_utils::progress::Discard,
-                &AtomicBool::default()
+                || false
             )?,
             gix_hash::ObjectId::empty_tree(*hk)
         );
@@ -95,7 +96,7 @@ fn never_writes_to_nowhere_and_finds_nothing() -> gix_testtools::TestResult {
         db.try_header(&expected)?.is_none(),
         "discarded writes must not make headers readable"
     );
-    assert!(!db.exists(&expected), "discarded writes must not exist");
+    assert!(!db.exists(&expected)?, "discarded writes must not exist");
 
     Ok(())
 }
@@ -121,7 +122,7 @@ fn never_fail_always_panics_on_all_object_access() {
         let _ = db.try_header(&blob_id);
     });
     assert_panics(|db, blob_id| {
-        db.exists(&blob_id);
+        let _ = db.exists(&blob_id);
     });
     assert_panics(|db, _| {
         let _ = db.write(&gix_object::Tree::default());

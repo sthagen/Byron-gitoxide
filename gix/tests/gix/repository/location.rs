@@ -45,7 +45,11 @@ fn relative_paths_retain_runtime_state_and_the_selected_index_after_changing_cwd
     std::fs::copy(".git/index", ".git/temporary-index")?;
     let mut repo = gix::open_opts(
         "some/..",
-        crate::restricted().config_overrides(["gitoxide.core.indexFile=temporary-index"]),
+        crate::restricted().config_overrides([
+            "gitoxide.core.indexFile=temporary-index",
+            "gitoxide.objects.maxDecodeWorkspaceBytes=1m",
+            "gitoxide.objects.maxPackEntryBytes=2m",
+        ]),
     )?
     .with_object_memory();
     let current_dir = repo.current_dir().to_owned();
@@ -69,6 +73,8 @@ fn relative_paths_retain_runtime_state_and_the_selected_index_after_changing_cwd
     let original_index = repo.index()?;
     repo.config_snapshot_mut().set_raw_value("core.abbrev", "8")?;
     repo.config_snapshot_mut()
+        .set_raw_value("core.sharedRepository", "0640")?;
+    repo.config_snapshot_mut()
         .set_raw_value("gitoxide.core.indexFile", "different-index")?;
     repo.set_namespace("location")?;
     repo.reference(
@@ -90,6 +96,16 @@ fn relative_paths_retain_runtime_state_and_the_selected_index_after_changing_cwd
         "every selected path is joined to the captured CWD without canonicalization or reselecting the index"
     );
     assert_eq!(repo.current_dir(), current_dir, "the opening CWD remains unchanged");
+    assert_eq!(
+        repo.refs.shared_repository_permissions,
+        gix::fs::SharedPermissions::Explicit(0o640),
+        "anchoring retains the reference store's sharing policy"
+    );
+    assert_eq!(
+        repo.objects.shared_repository_permissions,
+        gix::fs::SharedPermissions::Explicit(0o640),
+        "anchoring retains the object handle's sharing policy"
+    );
     assert_eq!(
         repo.config_snapshot().to_bstring(),
         config,
@@ -135,8 +151,16 @@ fn relative_paths_retain_runtime_state_and_the_selected_index_after_changing_cwd
     let next_blob_id = repo.write_blob(b"only in object memory after anchoring")?.detach();
     let disk = gix::open_opts(repo.git_dir(), crate::restricted())?;
     assert!(
-        !disk.has_object(blob_id) && !disk.has_object(next_blob_id),
+        !disk.has_object(blob_id)? && !disk.has_object(next_blob_id)?,
         "object memory stays enabled, so neither old nor new memory objects reach disk"
+    );
+    assert_eq!(
+        repo.objects.store_ref().decode_limits(),
+        gix_pack::data::DecodeLimits {
+            max_entry_bytes: Some(2 * 1024 * 1024),
+            max_decode_workspace_bytes: Some(1024 * 1024),
+        },
+        "reconstructing the ODB preserves both configured limits"
     );
     assert_eq!(
         Paths::of(&clone),
@@ -145,7 +169,7 @@ fn relative_paths_retain_runtime_state_and_the_selected_index_after_changing_cwd
     );
 
     assert!(
-        clone.has_object(blob_id),
+        clone.has_object(blob_id)?,
         "an existing clone retains its own memory objects"
     );
     #[cfg(feature = "index")]
@@ -264,7 +288,7 @@ fn linked_worktree_paths_are_anchored_independently() -> TestResult {
         source.current_dir().join("linked"),
         gix::worktree::add::Head::Detached(commit_id),
         gix::progress::Discard,
-        &std::sync::atomic::AtomicBool::default(),
+        &|| false,
     )?;
     let mut linked = gix::open_opts(".git/worktrees/linked", crate::restricted())?;
     let original_paths = Paths::of(&linked);

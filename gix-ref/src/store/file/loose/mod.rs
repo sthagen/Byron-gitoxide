@@ -60,9 +60,10 @@ mod init {
                 packed_buffer_mmap_threshold: packed_refs_mmap_threshold(),
                 common_dir: None,
                 write_reflog,
+                shared_repository_permissions: gix_fs::SharedPermissions::Umask,
                 namespace: None,
                 prohibit_windows_device_names,
-                packed: gix_fs::SharedFileSnapshotMut::new().into(),
+                packed: Default::default(),
                 object_hash,
                 precompose_unicode,
             }
@@ -98,9 +99,10 @@ mod init {
                 packed_buffer_mmap_threshold: packed_refs_mmap_threshold(),
                 common_dir: Some(common_dir),
                 write_reflog,
+                shared_repository_permissions: gix_fs::SharedPermissions::Umask,
                 namespace: None,
                 prohibit_windows_device_names,
-                packed: gix_fs::SharedFileSnapshotMut::new().into(),
+                packed: Default::default(),
                 object_hash,
                 precompose_unicode,
             }

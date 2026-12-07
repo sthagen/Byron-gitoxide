@@ -137,6 +137,7 @@ mod subsections {
         pub const SHALLOW_FILE: keys::Path = keys::Path::new_path("shallowFile", &Gitoxide::CORE)
             .with_default(b"shallow")
             .with_environment_override("GIT_SHALLOW_FILE")
+            .with_note("Overrides the shallow boundary for read-only operations. Repository fetch does not support this override.")
             .with_deviation(
                 "relative file paths will always be made relative to the git-common-dir, whereas `git` keeps them as is.",
             );
@@ -473,35 +474,93 @@ mod subsections {
 
     impl Objects {
         /// The `gitoxide.objects.cacheLimit` key.
+        ///
+        /// Sets the memory limit in bytes for caching fully decoded Git objects, separate from the
+        /// pack delta-base cache (`core.deltaBaseCacheLimit`). Git size suffixes are accepted, for
+        /// example `16m` for 16 MiB.
+        ///
+        /// The cache is disabled if this key is unset or set to `0`. Use `GIX_OBJECT_CACHE_MEMORY`
+        /// to override the configured value.
         pub const CACHE_LIMIT: keys::UnsignedInteger =
             keys::UnsignedInteger::new_unsigned_integer("cacheLimit", &Gitoxide::OBJECTS)
                 .with_note("If unset or 0, there is no object cache")
                 .with_environment_override("GIX_OBJECT_CACHE_MEMORY");
-        /// The `gitoxide.objects.allocLimit` key.
+
+        /// The `gitoxide.objects.maxDecodeWorkspaceBytes` key.
         ///
-        /// Implemented for:
-        /// - packed object decoding in `gix-pack::data::File`
-        /// - delta-tree packed object traversal in `gix-pack::index`
-        /// - multi-pack-index name decoding in `gix-pack::multi_index::File`
-        /// - direct packed-object inflation in `gix-odb`
-        pub const ALLOC_LIMIT: keys::UnsignedInteger =
-            keys::UnsignedInteger::new_unsigned_integer("allocLimit", &Gitoxide::OBJECTS)
-                .with_environment_override("GIT_ALLOC_LIMIT")
-                .with_note("The maximum size of a single allocation caused by user-controlled on-disk object data. In fact, it's used for all untrusted data that causes allocations.");
-        /// The default `allocLimitIfReducedTrust` in bytes applied when a repository is opened with reduced trust
-        /// and no explicit [`ALLOC_LIMIT`][Self::ALLOC_LIMIT] exists.
-        pub const ALLOC_LIMIT_IF_REDUCED_TRUST_DEFAULT: usize = 16 * 1024 * 1024;
-        /// The `gitoxide.objects.allocLimitIfReducedTrust` key.
+        /// Caps required decoded payload bytes, not allocated capacity or total memory. For a loose
+        /// object, this is the inflated payload. Pack lookup counts one payload for a direct entry
+        /// or a cache hit for the requested object, or two slots sized for the largest object in the
+        /// resolved delta chain plus all its inflated instructions. Delta-tree traversal counts the
+        /// inflated root payload or the parent, inflated instructions, and result of one delta task.
+        /// See [`gix_pack::data::DecodeLimits::max_decode_workspace_bytes`] for details.
         ///
-        /// If set, repositories opened with reduced trust receive [`ALLOC_LIMIT`][Self::ALLOC_LIMIT] set to this value
-        /// when no explicit allocation limit exists. A value of `0` disables this fallback.
-        pub const ALLOC_LIMIT_IF_REDUCED_TRUST: keys::UnsignedInteger =
-            keys::UnsignedInteger::new_unsigned_integer("allocLimitIfReducedTrust", &Gitoxide::OBJECTS).with_note(
-                "The default allocation limit used for reduced-trust repositories when no explicit allocLimit is configured; set to 0 to disable it",
-            );
-        /// The `gitoxide.objects.noReplace` key.
-        pub const NO_REPLACE: keys::Boolean = keys::Boolean::new_boolean("noReplace", &Gitoxide::OBJECTS);
+        /// A value of 0 disables the limit. If unset, the limit is 64 MiB with reduced trust and absent with full trust.
+        /// Git size suffixes are accepted. This setting is independent of `gitoxide.objects.maxPackEntryBytes`
+        /// and `core.bigFileThreshold`.
+        pub const MAX_DECODE_WORKSPACE_BYTES: keys::UnsignedInteger =
+            keys::UnsignedInteger::new_unsigned_integer("maxDecodeWorkspaceBytes", &Gitoxide::OBJECTS);
+
+        /// The `gitoxide.objects.maxPackEntryBytes` key.
+        ///
+        /// Caps the inflated bytes of each pack entry, including a delta's instructions.
+        /// A value of 0 disables the limit. If unset, the limit is 64 MiB with reduced trust and absent with full trust.
+        /// Git size suffixes are accepted.
+        pub const MAX_PACK_ENTRY_BYTES: keys::UnsignedInteger =
+            keys::UnsignedInteger::new_unsigned_integer("maxPackEntryBytes", &Gitoxide::OBJECTS);
+
+        /// Resolve decode workspace and pack entry size limits from configuration overrides alone.
+        ///
+        /// `trust` sets the default for each limit not specified in `overrides`: 64 MiB for
+        /// [`gix_sec::Trust::Reduced`] and no limit for [`gix_sec::Trust::Full`].
+        ///
+        /// `overrides` contains configuration assignments in `key=value` form,
+        /// which are trusted at either trust level.
+        pub fn decode_limits_from_overrides(
+            trust: gix_sec::Trust,
+            overrides: &[crate::bstr::BString],
+        ) -> crate::Result<gix_pack::data::DecodeLimits> {
+            let source = gix_config::Source::Api;
+            let mut config = gix_config::File::new(gix_config::file::Metadata::from(source));
+            crate::config::overrides::append(&mut config, overrides, source, |_| None)?;
+            Self::decode_limits(&config, trust, crate::config::section::is_trusted, false)
+        }
+
+        pub(crate) fn decode_limits(
+            config: &gix_config::File,
+            trust: gix_sec::Trust,
+            mut filter: fn(&gix_config::file::Metadata) -> bool,
+            lenient: bool,
+        ) -> crate::Result<gix_pack::data::DecodeLimits> {
+            use crate::config::cache::util::ApplyLeniency;
+
+            let fallback = (trust == gix_sec::Trust::Reduced).then_some(64 * 1024 * 1024);
+            let mut limit = |key: &'static keys::UnsignedInteger| {
+                key.try_into_u64(config.integer_filter(*key, &mut filter))
+                    .with_leniency(lenient)
+                    .map(|configured| configured.or(fallback).filter(|size| *size != 0))
+            };
+            Ok(gix_pack::data::DecodeLimits {
+                max_entry_bytes: limit(&Self::MAX_PACK_ENTRY_BYTES)?,
+                max_decode_workspace_bytes: limit(&Self::MAX_DECODE_WORKSPACE_BYTES)?,
+            })
+        }
+
+        /// The `gitoxide.objects.refreshAfter` key.
+        pub const REFRESH_AFTER: keys::DurationInMilliseconds =
+            keys::DurationInMilliseconds::new_duration("refreshAfter", &Gitoxide::OBJECTS)
+                .with_default(b"1000")
+                .with_note(
+                    "The minimum age of the last successful object database refresh before another object miss may refresh it, in milliseconds; 0 refreshes strictly on every miss",
+                );
         /// The `gitoxide.objects.replaceRefBase` key.
+        ///
+        /// The ref name prefix used to find replacement objects when opening a repository. The part
+        /// of the ref name after the prefix is the original object's hexadecimal ID, and the ref
+        /// points to the replacement object.
+        ///
+        /// Defaults to `refs/replace/` and can be overridden with `GIT_REPLACE_REF_BASE`. This key
+        /// is ignored when replacement refs are disabled.
         pub const REPLACE_REF_BASE: keys::Any = keys::Any::new("replaceRefBase", &Gitoxide::OBJECTS)
             .with_default(b"refs/replace/")
             .with_environment_override("GIT_REPLACE_REF_BASE");
@@ -515,8 +574,9 @@ mod subsections {
         fn keys(&self) -> &[&dyn Key] {
             &[
                 &Self::CACHE_LIMIT,
-                &Self::ALLOC_LIMIT,
-                &Self::ALLOC_LIMIT_IF_REDUCED_TRUST,
+                &Self::MAX_DECODE_WORKSPACE_BYTES,
+                &Self::MAX_PACK_ENTRY_BYTES,
+                &Self::REFRESH_AFTER,
                 &Self::REPLACE_REF_BASE,
             ]
         }

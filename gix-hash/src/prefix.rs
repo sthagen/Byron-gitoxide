@@ -46,17 +46,10 @@ impl Prefix {
     #[inline]
     #[must_use]
     pub fn hex_to_buf<'a>(&self, buf: &'a mut [u8]) -> &'a mut str {
-        let complete_bytes = self.hex_len / 2;
-        let complete_hex_len = complete_bytes * 2;
-        if complete_bytes != 0 {
-            faster_hex::hex_encode(&self.bytes.as_bytes()[..complete_bytes], &mut buf[..complete_hex_len])
-                .expect("buffer size was checked before encoding");
-        }
-        if self.hex_len % 2 == 1 {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            buf[complete_hex_len] = HEX[usize::from(self.bytes.as_bytes()[complete_bytes] >> 4)];
-        }
-        std::str::from_utf8_mut(&mut buf[..self.hex_len]).expect("hexadecimal object IDs are valid UTF-8")
+        faster_hex::Hex::new(self.bytes.as_bytes())
+            .leading_digits(self.hex_len)
+            .encode_to(buf)
+            .expect("buffer size must be at least `hex_len` bytes")
     }
 
     /// Write this prefix to `out` as lowercase hexadecimal characters.
@@ -83,17 +76,24 @@ impl Prefix {
 
     /// Provided with candidate id which is a full hash, determine how this prefix compares to it,
     /// only looking at the prefix bytes, ignoring everything behind that.
+    ///
+    /// If the candidate is shorter than this prefix, compare their shared digits and order the
+    /// prefix after the candidate when those digits match.
     pub fn cmp_oid(&self, candidate: &oid) -> Ordering {
-        let common_len = self.hex_len / 2;
+        let self_bytes = self.bytes.as_bytes();
+        let candidate_bytes = candidate.as_bytes();
+        if self.hex_len > self_bytes.len().min(candidate_bytes.len()) * 2 {
+            // Compare all available bytes. A prefix that doesn't fit cannot be an exact match.
+            return self_bytes.cmp(candidate_bytes).then(Ordering::Greater);
+        }
 
-        self.bytes.as_bytes()[..common_len]
-            .cmp(&candidate.as_bytes()[..common_len])
-            .then(if self.hex_len % 2 == 1 {
-                let half_byte_idx = self.hex_len / 2;
-                self.bytes.as_bytes()[half_byte_idx].cmp(&(candidate.as_bytes()[half_byte_idx] & 0xf0))
-            } else {
-                Ordering::Equal
-            })
+        let common_len = self.hex_len / 2;
+        match self_bytes[..common_len].cmp(&candidate_bytes[..common_len]) {
+            Ordering::Equal if self.hex_len % 2 == 1 => {
+                self_bytes[common_len].cmp(&(candidate_bytes[common_len] & 0xf0))
+            }
+            ordering => ordering,
+        }
     }
 
     /// Create an instance from the given hexadecimal prefix `value`, e.g. `35e77c16` would yield a `Prefix` with `hex_len()` = 8.
@@ -137,12 +137,7 @@ impl Prefix {
             hex[hex_len] = b'0';
             faster_hex::hex_decode(&hex[..=hex_len], dst)
         };
-        decode_result.map_err(|e| match e {
-            faster_hex::Error::InvalidChar | faster_hex::Error::Overflow => {
-                message("Invalid hex character").validation_error()
-            }
-            faster_hex::Error::InvalidLength(_) => panic!("This is already checked"),
-        })?;
+        decode_result.map_err(|_| message("Invalid hex character").validation_error())?;
 
         Ok(Prefix { bytes, hex_len })
     }
@@ -182,6 +177,7 @@ impl Prefix {
     }
 
     /// Return a type which displays this prefix in JJ-compatible reverse-hex notation.
+    #[gix_macros::unstable(since = "2026-08-12")]
     pub fn to_reverse_hex(&self) -> ReverseHexDisplay<'_> {
         ReverseHexDisplay::new(&self.bytes, self.hex_len)
     }
@@ -224,5 +220,30 @@ impl From<ObjectId> for Prefix {
 impl From<ChangeId> for Prefix {
     fn from(change_id: ChangeId) -> Self {
         ObjectId::from(change_id).into()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Prefix {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(rename = "Prefix")]
+        struct RawPrefix {
+            bytes: ObjectId,
+            hex_len: usize,
+        }
+
+        let RawPrefix { bytes, hex_len } = RawPrefix::deserialize(deserializer)?;
+        let max_len = bytes.kind().len_in_hex();
+        if hex_len > max_len {
+            return Err(serde::de::Error::custom(format_args!(
+                "A prefix of kind {} cannot be larger than {max_len} in hex, but {hex_len} was requested",
+                bytes.kind()
+            )));
+        }
+        Ok(Prefix { bytes, hex_len })
     }
 }

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use gix_error::{Message, OptionExt, ResourceExhaustionKind, Result, ResultExt, bail};
+use gix_error::{Message, ResourceExhaustionKind, Result, ResultExt, bail};
 
 use super::Tree;
 
@@ -8,14 +8,14 @@ use super::Tree;
 pub(super) type RefDeltaChildren = BTreeMap<gix_hash::ObjectId, Vec<u32>>;
 
 /// An item stored within the [`Tree`] whose data is stored in a pack file, identified by
-/// the offset of its first (`offset`) and last (`next_offset`) bytes.
+/// its starting offset (`offset`) and an exclusive upper bound (`next_offset`).
 ///
 /// It represents either a root entry, or one that relies on a base to be resolvable,
 /// alongside associated `data` `T`.
 pub struct Item<T> {
     /// The offset into the pack file at which the pack entry's data is located.
     pub offset: crate::data::Offset,
-    /// The offset of the next item in the pack file.
+    /// The offset of the next selected item, or the end of the pack entries for the last item.
     pub next_offset: crate::data::Offset,
     /// Data to store with each Item, effectively data associated with each entry in a pack.
     pub data: T,
@@ -52,25 +52,18 @@ fn allocation_error(kind: ResourceExhaustionKind) -> Message {
 }
 
 impl<T> Tree<T> {
-    /// Instantiate a empty tree capable of storing `num_objects` amounts of items.
-    pub(crate) fn with_capacity(num_objects: usize, alloc_limit_bytes: Option<usize>) -> Result<Self> {
-        let capacity = num_objects / 2;
-        let allocation_bytes = capacity
-            .checked_mul(std::mem::size_of::<Item<T>>())
-            .ok_or_raise(|| allocation_error(ResourceExhaustionKind::AllocationFailure))?;
-        if alloc_limit_bytes.is_some_and(|limit| allocation_bytes > limit) {
-            bail!(allocation_error(ResourceExhaustionKind::AllocationLimit));
-        }
-
+    pub(crate) fn with_capacity(num_objects: usize) -> Result<Self> {
         let mut root_items = Vec::new();
         root_items
-            .try_reserve_exact(capacity)
+            .try_reserve_exact(num_objects / 2)
             .or_raise(|| allocation_error(ResourceExhaustionKind::AllocationFailure))?;
         let mut child_items = Vec::new();
         child_items
-            .try_reserve_exact(capacity)
+            .try_reserve_exact(num_objects / 2)
             .or_raise(|| allocation_error(ResourceExhaustionKind::AllocationFailure))?;
         Ok(Tree {
+            decode_limits: Default::default(),
+            exact_entry_ranges: true,
             root_items,
             child_items,
             last_seen: None,
@@ -138,6 +131,7 @@ impl<T> Tree<T> {
     /// custom `data` with it.
     pub(crate) fn add_root(&mut self, offset: crate::data::Offset, data: T) -> Result {
         self.assert_is_incrementing_and_update_next_offset(offset)?;
+        Self::reserve_item(&mut self.root_items)?;
         self.last_seen = NodeKind::Root.into();
         self.root_items.push(Item {
             offset,
@@ -158,6 +152,7 @@ impl<T> Tree<T> {
         data: T,
     ) -> Result {
         self.assert_is_incrementing_and_update_next_offset(offset)?;
+        Self::reserve_item(&mut self.child_items)?;
 
         let next_child_index = self.child_items.len();
         // SAFETY INVARIANT upheld:
@@ -202,6 +197,7 @@ impl<T> Tree<T> {
         data: T,
     ) -> Result {
         self.assert_is_incrementing_and_update_next_offset(offset)?;
+        Self::reserve_item(&mut self.child_items)?;
 
         let child_index = self.child_items.len() as u32;
         self.ref_child_indices.entry(base_id).or_default().push(child_index);
@@ -214,13 +210,19 @@ impl<T> Tree<T> {
         });
         Ok(())
     }
+
+    fn reserve_item(items: &mut Vec<Item<T>>) -> Result {
+        items
+            .try_reserve(1)
+            .or_raise(|| allocation_error(ResourceExhaustionKind::AllocationFailure))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn unresolved_ref_delta_parent_is_corruption() -> gix_testtools::TestResult {
-        let mut tree = super::Tree::with_capacity(1, None)?;
+        let mut tree = super::Tree::with_capacity(1)?;
         tree.add_child(24, 12, ())?;
         let err = tree
             .set_pack_entries_end_and_resolve_ref_offsets(32)
@@ -240,7 +242,7 @@ mod tests {
 
     #[test]
     fn forward_ref_delta_parent_is_allowed() -> gix_testtools::TestResult {
-        let mut tree = super::Tree::with_capacity(2, None)?;
+        let mut tree = super::Tree::with_capacity(2)?;
         tree.add_child(24, 12, ())?;
         tree.add_root(24, ())?;
         tree.set_pack_entries_end_and_resolve_ref_offsets(32)?;
@@ -254,7 +256,7 @@ mod tests {
 
     #[test]
     fn pack_end_must_follow_the_last_entry() -> gix_testtools::TestResult {
-        let mut tree = super::Tree::with_capacity(1, None)?;
+        let mut tree = super::Tree::with_capacity(1)?;
         tree.add_root(12, ())?;
         let err = tree
             .set_pack_entries_end_and_resolve_ref_offsets(12)
@@ -264,11 +266,16 @@ mod tests {
     }
 
     #[test]
-    fn allocation_failure_is_reported() {
-        let err = super::Tree::<()>::with_capacity(usize::MAX, None)
+    fn allocation_failure_is_reported() -> gix_testtools::TestResult {
+        let err = super::Tree::<()>::with_capacity(usize::MAX)
             .err()
             .expect("an impossible attacker-controlled capacity must return an allocation error");
-        insta::assert_debug_snapshot!(err, "allocation failure is reported", @"The pack delta tree is too large to fit in memory");
+        insta::assert_debug_snapshot!(err, "allocation failure is reported", @"
+        The pack delta tree is too large to fit in memory
+
+        Caused by:
+            0: memory allocation failed because the computed capacity exceeded the collection's maximum
+        ");
         assert_eq!(
             err.classify().find_map(|classification| match classification.class() {
                 gix_error::Class::ResourceExhaustion(kind) => Some(kind),
@@ -277,21 +284,10 @@ mod tests {
             Some(gix_error::ResourceExhaustionKind::AllocationFailure)
         );
 
-        let err = super::Tree::<()>::with_capacity(2, Some(0))
-            .err()
-            .expect("the configured allocation limit must apply to delta-tree storage");
-        insta::assert_debug_snapshot!(err, "allocation failure is reported", @"The pack delta tree is too large to fit in memory");
-        assert_eq!(
-            err.classify().find_map(|classification| match classification.class() {
-                gix_error::Class::ResourceExhaustion(kind) => Some(kind),
-                _ => None,
-            }),
-            Some(gix_error::ResourceExhaustionKind::AllocationLimit)
-        );
+        Ok(())
     }
 
     mod from_offsets_in_pack {
-        use std::sync::atomic::AtomicBool;
 
         use gix_error::{ErrorExt, TestResult, message};
 
@@ -332,7 +328,7 @@ mod tests {
                 &|_| first_entry_offset,
                 &|_| Ok(None),
                 &mut gix_utils::progress::Discard,
-                &AtomicBool::new(false),
+                &|| false,
                 gix_hash::Kind::Sha1,
             );
 
@@ -355,7 +351,7 @@ mod tests {
                     &|offset| *offset,
                     &|_| Ok(None),
                     &mut gix_utils::progress::Discard,
-                    &AtomicBool::new(false),
+                    &|| false,
                     gix_hash::Kind::Sha1,
                 )
                 .err()
@@ -401,7 +397,7 @@ mod tests {
                         .expect("the failing resolver is called only once"))
                 },
                 &mut gix_utils::progress::Discard,
-                &AtomicBool::new(false),
+                &|| false,
                 gix_hash::Kind::Sha1,
             )
             .err()
@@ -445,7 +441,7 @@ mod tests {
                     Ok(None)
                 },
                 &mut gix_utils::progress::Discard,
-                &AtomicBool::new(false),
+                &|| false,
                 gix_hash::Kind::Sha1,
             )
             .err()
@@ -485,7 +481,7 @@ mod tests {
                     Ok(Some(offsets[0]))
                 },
                 &mut gix_utils::progress::Discard,
-                &AtomicBool::new(false),
+                &|| false,
                 gix_hash::Kind::Sha1,
             )?;
 
@@ -524,11 +520,11 @@ mod tests {
             let idx = pack::index::File::at(fixture_path(index_path), gix_hash::Kind::Sha1)?;
             crate::cache::delta::Tree::from_offsets_in_pack(
                 &fixture_path(pack_path),
-                idx.sorted_offsets().into_iter(),
+                idx.sorted_offsets()?.into_iter(),
                 &|ofs| *ofs,
-                &|id| Ok(idx.lookup(id).map(|index| idx.pack_offset_at_index(index))),
+                &|id| idx.lookup(id).map(|index| idx.pack_offset_at_index(index)).transpose(),
                 &mut gix_utils::progress::Discard,
-                &AtomicBool::new(false),
+                &|| false,
                 gix_hash::Kind::Sha1,
             )?;
             Ok(())

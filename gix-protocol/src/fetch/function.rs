@@ -1,13 +1,12 @@
-use std::{
-    path::Path,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::path::Path;
 
 use gix_error::{Result, ResultExt, bail, message, validation};
+use gix_fs::{FileStamp, SharedPermissions, Symlinks};
 use gix_utils::progress::DynNestedProgress;
 
 use crate::fetch::{
-    Arguments, Context, Negotiate, NegotiateOutcome, Options, Outcome, ProgressId, Shallow, Tags, negotiate,
+    Arguments, Context, Negotiate, NegotiateOutcome, Options, Outcome, ProgressId, Shallow, Tags,
+    UnrequestedShallowUpdates, negotiate, response::ShallowUpdate,
 };
 #[crate::bisync::only_async]
 use crate::transport::client::async_io::{ExtendedBufRead, HandleProgress, Transport};
@@ -16,12 +15,15 @@ use crate::transport::client::blocking_io::{ExtendedBufRead, HandleProgress, Tra
 
 /// Perform one fetch operation, relying on a `transport`.
 /// `negotiate` is used to run the negotiation of objects that should be contained in the pack, *if* one is to be received.
-/// `progress` and `should_interrupt` is passed to all potentially long-running parts of the operation.
+/// `progress` reports the operation's progress, and `should_interrupt` returns `true` to request cancellation.
 ///
-/// `consume_pack(pack_read, progress, interrupt) -> bool` is always called to consume all bytes that are sent by the server, returning `true` if we should assure the pack is read to the end,
-/// or `false` to do nothing. Dropping the reader without reading to EOF (i.e. returning `false`) is an offense to the server, and
-/// `transport` won't be in the correct state to perform additional operations, or indicate the end of operation.
-/// Note that the passed reader blocking as the pack-writing is blocking as well.
+/// `consume_pack(pack_read, progress, should_interrupt) -> Result<bool>` reads the pack sent by the server.
+/// It receives a blocking reader, even in an async fetch, and can poll the same `should_interrupt` predicate
+/// to stop pack processing early.
+///
+/// The return value controls whether `fetch` drains the stream after the callback: `Ok(true)` lets `fetch`
+/// read any remaining bytes and the final flush packet, while `Ok(false)` skips draining. Leaving unread
+/// data in the stream can prevent `transport` from performing more operations or ending the interaction cleanly.
 ///
 /// The `Context` and `Options` further define parts of this `fetch` operation.
 ///
@@ -39,9 +41,13 @@ use crate::transport::client::blocking_io::{ExtendedBufRead, HandleProgress, Tra
 #[crate::bisync::bisync]
 pub async fn fetch<P, T>(
     negotiate: &mut impl Negotiate,
-    consume_pack: impl FnOnce(&mut dyn std::io::BufRead, &mut dyn DynNestedProgress, &AtomicBool) -> Result<bool>,
+    consume_pack: impl FnOnce(
+        &mut dyn std::io::BufRead,
+        &mut dyn DynNestedProgress,
+        &(dyn Fn() -> bool + Sync),
+    ) -> Result<bool>,
     mut progress: P,
-    should_interrupt: &AtomicBool,
+    should_interrupt: &(dyn Fn() -> bool + Sync),
     Context {
         handshake,
         transport,
@@ -50,9 +56,10 @@ pub async fn fetch<P, T>(
     }: Context<'_, T>,
     Options {
         shallow_file,
+        shared_repository_permissions,
         shallow,
         tags,
-        reject_shallow_remote,
+        unrequested_shallow_updates,
     }: Options<'_>,
 ) -> Result<Option<Outcome>>
 where
@@ -73,6 +80,7 @@ where
 
     crate::fetch::Response::check_required_features(protocol_version, &fetch_features)?;
     let sideband_all = fetch_features.iter().any(|(n, _)| *n == "sideband-all");
+    let no_done = fetch_features.iter().any(|(n, _)| *n == "no-done");
     let mut arguments = Arguments::new(protocol_version, fetch_features, trace_packetlines);
     if matches!(tags, Tags::Included) {
         if !arguments.can_use_include_tag() {
@@ -82,7 +90,18 @@ where
         }
         arguments.use_include_tag();
     }
-    let (shallow_commits, mut shallow_lock) = add_shallow_args(&mut arguments, shallow, &shallow_file)?;
+    let object_hash = super::refmap::init::extract_object_hash(&handshake.capabilities)?;
+    let ShallowState {
+        commits: shallow_commits,
+        lock: mut shallow_lock,
+        stamp: shallow_stamp,
+    } = add_shallow_args(
+        &mut arguments,
+        shallow,
+        &shallow_file,
+        object_hash,
+        shared_repository_permissions,
+    )?;
 
     let negotiate_span = gix_trace::detail!(
         "negotiate",
@@ -107,7 +126,7 @@ where
                 let _round = gix_trace::detail!("negotiate round", round = rounds.len() + 1);
                 progress.step();
                 progress.set_name(format!("negotiate (round {})", rounds.len() + 1));
-                if should_interrupt.load(Ordering::Relaxed) {
+                if should_interrupt() {
                     bail!(
                         "We were unable to figure out what objects the server should send after {} round(s)"
                             .cancelled(),
@@ -126,10 +145,15 @@ where
                 if sideband_all {
                     setup_remote_progress(&mut progress, &mut reader, should_interrupt);
                 }
-                let response =
-                    crate::fetch::Response::from_line_reader(protocol_version, &mut reader, is_done, !is_done)
-                        .await
-                        .or_raise(|| message("Could not decode server reply"))?;
+                let response = crate::fetch::Response::from_line_reader(
+                    protocol_version,
+                    object_hash,
+                    &mut reader,
+                    is_done || no_done,
+                    !is_done,
+                )
+                .await
+                .or_raise(|| message("Could not decode server reply"))?;
                 let has_pack = response.has_pack();
                 previous_response = Some(response);
                 if has_pack {
@@ -146,13 +170,45 @@ where
 
             let mut previous_response = previous_response.expect("knowledge of a pack means a response was received");
             previous_response.append_v1_shallow_updates(v1_shallow_updates);
-            if !previous_response.shallow_updates().is_empty() && shallow_lock.is_none() {
-                if reject_shallow_remote {
-                    bail!(validation(
-                        "Receiving objects from shallow remotes is prohibited due to the value of `clone.rejectShallow`"
-                    ));
+            let shallow_updates = previous_response.shallow_updates();
+            if !shallow_updates.is_empty() && shallow_lock.is_none() {
+                match unrequested_shallow_updates {
+                    UnrequestedShallowUpdates::Reject => {
+                        bail!(validation(
+                            "Receiving objects from shallow remotes is prohibited due to the value of `clone.rejectShallow`"
+                        ));
+                    }
+                    UnrequestedShallowUpdates::Accept => {
+                        let lock = acquire_shallow_lock(&shallow_file, shared_repository_permissions)?;
+                        let current = FileStamp::at(&shallow_file, Symlinks::Follow)
+                            .or_raise(|| message("Could not recheck the 'shallow' file under lock"))?;
+                        if current != shallow_stamp {
+                            bail!(validation("The 'shallow' file changed during fetch negotiation"));
+                        }
+                        shallow_lock = Some(lock);
+                    }
+                    UnrequestedShallowUpdates::KeepLocal => {
+                        let boundary_change = || {
+                            validation("The remote requires changing shallow boundaries, but no change was requested")
+                        };
+                        let mut remote_shallow_roots = Vec::new();
+                        for update in shallow_updates {
+                            let ShallowUpdate::Shallow(commit_id) = update else {
+                                bail!(boundary_change());
+                            };
+                            if !shallow_commits.as_ref().is_some_and(|commits| {
+                                commits.head == *commit_id || commits.tail.binary_search(commit_id).is_ok()
+                            }) {
+                                remote_shallow_roots.push(*commit_id);
+                            }
+                        }
+                        if !remote_shallow_roots.is_empty()
+                            && !negotiate.has_local_commit_history(&remote_shallow_roots, should_interrupt)?
+                        {
+                            bail!(boundary_change());
+                        }
+                    }
                 }
-                shallow_lock = acquire_shallow_lock(&shallow_file).map(Some)?;
             }
 
             let (mut reader, may_read_to_end) =
@@ -170,11 +226,11 @@ where
             drop(reader);
 
             if let Some(shallow_lock) = shallow_lock
-                && !previous_response.shallow_updates().is_empty()
+                && !shallow_updates.is_empty()
             {
-                gix_shallow::write(shallow_lock, shallow_commits, previous_response.shallow_updates()).or_raise(
-                    || message("Could not write 'shallow' file to incorporate remote updates after fetching"),
-                )?;
+                gix_shallow::write(shallow_lock, shallow_commits, shallow_updates).or_raise(|| {
+                    message("Could not write 'shallow' file to incorporate remote updates after fetching")
+                })?;
             }
             Ok(Some(Outcome {
                 last_response: previous_response,
@@ -187,9 +243,9 @@ where
 #[crate::bisync::only_async]
 fn consume_received_pack<R>(
     reader: R,
-    consume: impl FnOnce(&mut dyn std::io::BufRead, &mut dyn DynNestedProgress, &AtomicBool) -> Result<bool>,
+    consume: impl FnOnce(&mut dyn std::io::BufRead, &mut dyn DynNestedProgress, &(dyn Fn() -> bool + Sync)) -> Result<bool>,
     progress: &mut dyn DynNestedProgress,
-    should_interrupt: &AtomicBool,
+    should_interrupt: &(dyn Fn() -> bool + Sync),
 ) -> Result<(R, bool)>
 where
     R: crate::futures_io::AsyncBufRead + Unpin,
@@ -203,9 +259,9 @@ where
 #[crate::bisync::only_sync]
 fn consume_received_pack<R>(
     mut reader: R,
-    consume: impl FnOnce(&mut dyn std::io::BufRead, &mut dyn DynNestedProgress, &AtomicBool) -> Result<bool>,
+    consume: impl FnOnce(&mut dyn std::io::BufRead, &mut dyn DynNestedProgress, &(dyn Fn() -> bool + Sync)) -> Result<bool>,
     progress: &mut dyn DynNestedProgress,
-    should_interrupt: &AtomicBool,
+    should_interrupt: &(dyn Fn() -> bool + Sync),
 ) -> Result<(R, bool)>
 where
     R: std::io::BufRead,
@@ -227,21 +283,43 @@ fn read_remaining(reader: &mut impl std::io::Read) -> std::io::Result<()> {
     std::io::copy(reader, &mut std::io::sink()).map(|_| ())
 }
 
-fn acquire_shallow_lock(shallow_file: &Path) -> Result<gix_lock::File> {
-    gix_lock::File::acquire_to_update_resource(shallow_file, gix_lock::acquire::Fail::Immediately, None, 0)
-        .or_raise(|| message("'shallow' file could not be locked in preparation for writing changes"))
+fn acquire_shallow_lock(
+    shallow_file: &Path,
+    shared_repository_permissions: SharedPermissions,
+) -> Result<gix_lock::File> {
+    gix_lock::File::acquire_to_update_resource(
+        shallow_file,
+        gix_lock::acquire::Fail::Immediately,
+        None,
+        shared_repository_permissions,
+    )
+    .or_raise(|| message("'shallow' file could not be locked in preparation for writing changes"))
+}
+
+struct ShallowState {
+    commits: Option<nonempty::NonEmpty<gix_hash::ObjectId>>,
+    lock: Option<gix_lock::File>,
+    stamp: Option<FileStamp>,
 }
 
 fn add_shallow_args(
     args: &mut Arguments,
     shallow: &Shallow,
     shallow_file: &std::path::Path,
-) -> Result<(Option<nonempty::NonEmpty<gix_hash::ObjectId>>, Option<gix_lock::File>)> {
+    object_hash: gix_hash::Kind,
+    shared_repository_permissions: SharedPermissions,
+) -> Result<ShallowState> {
     let expect_change = *shallow != Shallow::NoChange;
-    let shallow_lock = expect_change.then(|| acquire_shallow_lock(shallow_file)).transpose()?;
+    let shallow_lock = expect_change
+        .then(|| acquire_shallow_lock(shallow_file, shared_repository_permissions))
+        .transpose()?;
 
-    let shallow_commits = gix_shallow::read(shallow_file)
-        .or_raise(|| message("Could not read 'shallow' file to send current shallow boundary"))?;
+    let (shallow_commits, stamp) = match FileStamp::open(shallow_file, Symlinks::Follow)
+        .or_raise(|| message("Could not open 'shallow' file to send current shallow boundary"))?
+    {
+        Some((file, stamp)) => (gix_shallow::read_from(file, object_hash)?, Some(stamp)),
+        None => (None, None),
+    };
     if (shallow_commits.is_some() || expect_change) && !args.can_use_shallow() {
         // NOTE: if this is an issue, we can always unshallow the repo ourselves.
         bail!(validation(
@@ -275,19 +353,23 @@ fn add_shallow_args(
             }
         }
     }
-    Ok((shallow_commits, shallow_lock))
+    Ok(ShallowState {
+        commits: shallow_commits,
+        lock: shallow_lock,
+        stamp,
+    })
 }
 
 fn setup_remote_progress<'a>(
     progress: &mut dyn gix_utils::progress::DynNestedProgress,
     reader: &mut Box<dyn ExtendedBufRead<'a> + Unpin + 'a>,
-    should_interrupt: &'a AtomicBool,
+    should_interrupt: &'a (dyn Fn() -> bool + Sync),
 ) {
     reader.set_progress_handler(Some(Box::new({
         let mut remote_progress = progress.add_child_with_id("remote".to_string(), ProgressId::RemoteProgress.into());
         move |is_err: bool, data: &[u8]| {
             crate::RemoteProgress::translate_to_progress(is_err, data, &mut remote_progress);
-            if should_interrupt.load(Ordering::Relaxed) {
+            if should_interrupt() {
                 std::ops::ControlFlow::Break(())
             } else {
                 std::ops::ControlFlow::Continue(())

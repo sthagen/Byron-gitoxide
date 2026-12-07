@@ -6,6 +6,42 @@ use crate::{
     util::hex_to_id_sha1_only,
 };
 
+fn reflog_edge_case_matches_git(name: &str) -> TestResult {
+    let fixture = gix_testtools::scripted_fixture_read_only("make_reflog_edge_cases.sh")?;
+    let repo = gix::open_opts(fixture.join(name), crate::restricted())?;
+    let baseline = std::fs::read_to_string(fixture.join(name).join("baseline.git"))?;
+    for spec in baseline.lines().step_by(2) {
+        if let Ok(actual) = parse_spec(spec, &repo) {
+            assert!(
+                !actual.single().expect("a reflog lookup yields one object").is_null(),
+                "{name}: {spec} must name an object"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn reflog_expired_history_matches_git() -> TestResult {
+    reflog_edge_case_matches_git("expired")
+}
+
+#[test]
+fn reflog_deletion_matches_git() -> TestResult {
+    reflog_edge_case_matches_git("deletion")
+}
+
+#[test]
+fn reflog_stale_symbolic_log_matches_git() -> TestResult {
+    reflog_edge_case_matches_git("stale")
+}
+
+#[test]
+fn reflog_dangling_ref_matches_git() -> TestResult {
+    reflog_edge_case_matches_git("dangling")?;
+    reflog_edge_case_matches_git("null-log")
+}
+
 #[test]
 fn symbolic_references_use_their_own_log_or_the_final_targets() -> gix_testtools::TestResult {
     let fixture = gix_testtools::scripted_fixture_read_only("make_symbolic_ref_reflogs.sh")?;
@@ -48,7 +84,7 @@ fn nth_prior_checkout() {
     ] {
         let parsed = parse_spec(spec, &repo).unwrap_or_else(|_| panic!("{spec} to be parsed successfully"));
         assert_eq!(parsed.first_reference().expect("present"), prior_branch);
-        assert_eq!(parsed.second_reference(), None);
+        assert!(parsed.second_reference().is_none());
     }
 
     insta::assert_debug_snapshot!(parse_spec("@{-6}", &repo).expect_err("nth prior checkout").probable_cause(), "nth prior checkout", @r#"
@@ -82,6 +118,26 @@ fn nth_prior_checkout_to_deleted_branch_named_like_object_matches_git() -> TestR
 }
 
 #[test]
+fn nth_prior_checkout_preserves_annotated_tag_matches_git() -> TestResult {
+    for fixture in ["prior_checkout_tag_loose", "prior_checkout_tag_packed"] {
+        let repo = repo(fixture)?;
+        for (prior, named, kind) in [
+            ("@{-1}", "main", gix::objs::Kind::Tag),
+            ("@{-1}^{}", "main^{}", gix::objs::Kind::Commit),
+        ] {
+            let actual = parse_spec(prior, &repo)?.single().expect("one revision");
+            assert_eq!(
+                actual,
+                parse_spec(named, &repo)?.single().expect("one revision"),
+                "the prior checkout resolves just like its name"
+            );
+            assert_eq!(actual.object()?.kind, kind, "only an explicit peel follows the tag");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn by_index_unborn_head() {
     let repo = &repo("new").unwrap();
 
@@ -106,7 +162,11 @@ fn by_index() {
             "refs/heads/main",
             "it sets the reference name even if it is implied"
         );
-        assert_eq!(spec.second_reference(), None);
+        assert_eq!(
+            spec.second_reference(),
+            None,
+            "a reflog selector resolves a single revision"
+        );
     }
 
     {
@@ -116,11 +176,15 @@ fn by_index() {
             Spec::from_id(hex_to_id_sha1_only("5b3f9e24965d0b28780b7ce5daf2b5b7f7e0459f").attach(repo))
         );
         assert_eq!(
-            spec.first_reference().map(|r| r.name.to_string()),
+            spec.first_reference().map(|r| r.name().to_string()),
             Some("HEAD".into()),
             "explicit references are picked up as usual"
         );
-        assert_eq!(spec.second_reference(), None);
+        assert_eq!(
+            spec.second_reference(),
+            None,
+            "a reflog selector resolves a single revision"
+        );
     }
 
     insta::assert_debug_snapshot!(parse_spec("main@{12345}", repo)

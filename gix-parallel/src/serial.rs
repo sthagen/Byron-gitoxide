@@ -2,7 +2,7 @@ use crate::Reduce;
 
 #[cfg(not(feature = "parallel"))]
 mod not_parallel {
-    use std::sync::atomic::{AtomicBool, AtomicIsize};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
     /// Runs `left` and then `right`, one after another, returning their output when both are done.
     pub fn join<O1, O2>(left: impl FnOnce() -> O1, right: impl FnOnce() -> O2) -> (O1, O2) {
@@ -15,6 +15,7 @@ mod not_parallel {
         _env: std::marker::PhantomData<&'env mut &'env ()>,
     }
 
+    /// A thread builder which runs its closure immediately when `parallel` is disabled.
     pub struct ThreadBuilder;
 
     /// Create a builder for threads which allows them to be spawned into a scope and configured prior to spawning.
@@ -26,9 +27,11 @@ mod not_parallel {
     unsafe impl Sync for Scope<'_, '_> {}
 
     impl ThreadBuilder {
+        /// Accept a thread name without effect during serial execution.
         pub fn name(self, _new: String) -> Self {
             self
         }
+        /// Run `f` immediately within `scope` and return its completed handle.
         pub fn spawn_scoped<'scope, 'env, F, T>(
             &self,
             scope: &'scope Scope<'scope, 'env>,
@@ -71,7 +74,7 @@ mod not_parallel {
     /// A handle that can be used to join its scoped thread.
     ///
     /// This struct is created by the [`Scope::spawn`] method and the
-    /// [`ScopedThreadBuilder::spawn`] method.
+    /// [`ThreadBuilder::spawn_scoped`] method.
     pub struct ScopedJoinHandle<'scope, T> {
         /// Holds the result of the inner closure.
         result: T,
@@ -79,9 +82,11 @@ mod not_parallel {
     }
 
     impl<T> ScopedJoinHandle<'_, T> {
+        /// Return the completed closure's result.
         pub fn join(self) -> std::thread::Result<T> {
             Ok(self.result)
         }
+        /// Always return `true`, as serial execution completes before returning the handle.
         pub fn is_finished(&self) -> bool {
             true
         }
@@ -91,22 +96,25 @@ mod not_parallel {
     ///
     /// This is the single-threaded counterpart of the parallel implementation: `thread_limit` is ignored,
     /// `new_thread_state` receives worker index `0`, and `consume` receives a zero `threads_left` counter.
-    /// After each item, `periodic` is called; `None` stops processing successfully, while its duration is ignored.
+    /// After each item, unless the consumer requested a stop, `periodic` is called; `None` stops processing successfully, while its duration is ignored.
     /// An error from `consume` stops processing and is returned without calling `state_to_rval`.
     pub fn in_parallel_with_slice<I, S, R, E>(
         input: &mut [I],
         _thread_limit: Option<usize>,
         new_thread_state: impl FnOnce(usize) -> S + Clone,
-        mut consume: impl FnMut(&mut I, &mut S, &AtomicIsize, &AtomicBool) -> Result<(), E> + Clone,
+        mut consume: impl FnMut(&mut I, &mut S, &AtomicIsize, &(dyn Fn() -> bool + Sync), &dyn Fn()) -> Result<(), E>
+        + Clone,
         mut periodic: impl FnMut() -> Option<std::time::Duration>,
         state_to_rval: impl FnOnce(S) -> R + Clone,
     ) -> Result<Vec<R>, E> {
         let mut state = new_thread_state(0);
-        let should_interrupt = &AtomicBool::default();
+        let stop = AtomicBool::default();
+        let should_interrupt = || stop.load(Ordering::Relaxed);
+        let request_stop = || stop.store(true, Ordering::Relaxed);
         let threads_left = &AtomicIsize::default();
         for item in input {
-            consume(item, &mut state, threads_left, should_interrupt)?;
-            if periodic().is_none() {
+            consume(item, &mut state, threads_left, &should_interrupt, &request_stop)?;
+            if should_interrupt() || periodic().is_none() {
                 break;
             }
         }
@@ -115,7 +123,7 @@ mod not_parallel {
 }
 
 #[cfg(not(feature = "parallel"))]
-pub use not_parallel::{Scope, build_thread, in_parallel_with_slice, join, threads};
+pub use not_parallel::{Scope, ScopedJoinHandle, ThreadBuilder, build_thread, in_parallel_with_slice, join, threads};
 
 /// Read items from `input` and `consume` them in a single thread, producing an output to be collected by a `reducer`,
 /// whose task it is to aggregate these outputs into the final result returned by this function.

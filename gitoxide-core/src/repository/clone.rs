@@ -50,10 +50,11 @@ pub(crate) mod function {
             bail!(gix::error::unsupported("JSON output isn't yet supported for fetching."));
         }
 
-        let url: gix::Url = url.as_ref().try_into()?;
+        let url = gix::path::os_str_into_bstr(url.as_ref())?;
         let directory = directory.map_or_else(
             || {
-                let path = gix::path::from_bstr(Cow::Borrowed(url.path.as_ref()))?;
+                let parsed = gix::url::parse(url)?;
+                let path = gix::path::from_bstr(Cow::Borrowed(parsed.path.as_ref()))?;
                 if !bare && path.extension() == Some(OsStr::new("git")) {
                     path.file_stem().map(Into::into)
                 } else {
@@ -85,12 +86,12 @@ pub(crate) mod function {
             .with_shallow(shallow)
             .with_ref_name(ref_name.as_ref())?
             .with_revision(revision)?
-            .fetch_then_checkout(&mut progress, &gix::interrupt::IS_INTERRUPTED)?;
+            .fetch_then_checkout(&mut progress, &gix::interrupt::is_triggered)?;
 
         let (repo, outcome) = if bare {
             (checkout.persist(), None)
         } else {
-            let (repo, outcome) = checkout.main_worktree(progress, &gix::interrupt::IS_INTERRUPTED)?;
+            let (repo, outcome) = checkout.main_worktree(progress, &gix::interrupt::is_triggered)?;
             (repo, Some(outcome))
         };
 
@@ -107,15 +108,13 @@ pub(crate) mod function {
             Status::Change {
                 update_refs, negotiate, ..
             } => {
-                let remote = repo
-                    .find_default_remote(gix::remote::Direction::Fetch)
-                    .expect("one origin remote")?;
-                let ref_specs = remote.refspecs(gix::remote::Direction::Fetch);
+                // Bare clones don't persist the refspecs used for their initial fetch.
+                let ref_specs = fetch_outcome.ref_map.refspecs.clone();
                 print_updates(
                     &repo,
                     &negotiate,
                     update_refs,
-                    ref_specs,
+                    &ref_specs,
                     fetch_outcome.ref_map,
                     &mut out,
                     &mut err,

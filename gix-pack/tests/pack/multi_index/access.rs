@@ -10,7 +10,7 @@ fn multi_index_from_memory(object_hash: gix_hash::Kind) -> gix_pack::multi_index
             .expect("test fixture exists")
             .join(".git/objects/pack/multi-pack-index"),
     );
-    let file = gix_pack::multi_index::File::from_data(data, path, None).expect("valid multi-index");
+    let file = gix_pack::multi_index::File::from_data(data, path).expect("valid multi-index");
     assert_eq!(file.object_hash(), object_hash);
     file
 }
@@ -87,6 +87,22 @@ fn lookup_missing() {
     let mut candidates = 1..1;
     assert!(file.lookup_prefix(prefix, Some(&mut candidates)).is_none());
     assert_eq!(candidates, 0..0);
+}
+
+#[test]
+fn lookup_prefix_longer_than_index_hash() -> gix_testtools::TestResult {
+    let object_hash = object_hash();
+    if object_hash != gix_hash::Kind::Sha1 {
+        return Ok(());
+    }
+    let (file, _path) = multi_index(object_hash);
+    let prefix = gix_hash::Prefix::from_hex(&format!("{}0", file.oid_at_index(0)))?;
+    assert_eq!(
+        file.lookup_prefix(prefix, None),
+        None,
+        "a prefix longer than a SHA-1 object ID cannot match, even if it starts with that ID"
+    );
+    Ok(())
 }
 
 #[test]

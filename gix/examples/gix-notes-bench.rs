@@ -10,7 +10,7 @@
 //! Append `--no-compression` after the notes ref to disable pack compression (zlib level 0 instead of 6).
 //!
 //! Replace `all` with a positive limit for a smaller run. Traverse `HEAD` and its ancestors, stopping
-//! when the limit is reached. A commit-graph file is optional and used as a traversal cache if available.
+//! when the limit is reached. An optional commit-graph file can accelerate traversal.
 //! Each note contains the annotated commit's hexadecimal ID followed by a newline.
 //! One retained notes state stages all edits before serializing
 //! the final trees and a single notes commit into memory. Packing includes compression, index creation,
@@ -28,7 +28,6 @@ use std::{
     fs::File,
     io::Cursor,
     path::PathBuf,
-    sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 
@@ -171,7 +170,7 @@ fn main() -> Result<()> {
         &mut Cursor::new(pack),
         Some(&pack_dir),
         &mut gix::progress::Discard,
-        &AtomicBool::new(false),
+        &|| false,
         None::<gix::objs::find::Never>,
         hash,
         gix_pack::bundle::write::Options {

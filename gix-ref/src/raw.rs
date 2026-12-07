@@ -10,10 +10,9 @@ pub struct Reference {
     pub name: FullName,
     /// The target of the reference, either a symbolic reference by full name or a possibly intermediate object by its id.
     pub target: Target,
-    /// The fully peeled object to which this reference ultimately points to after following all symbolic refs and all annotated
-    /// tags. Only guaranteed to be set after
-    /// [`Reference::peel_to_id()`](crate::file::ReferenceExt::peel_to_id) was called or if this reference originated
-    /// from a packed ref.
+    /// The object this reference ultimately points to after following all symbolic refs and annotated tags.
+    /// Set by a successful [`Reference::peel_to_id()`](crate::file::ReferenceExt::peel_to_id) call or when
+    /// the packed reference records a peeled ID. Even a `fully-peeled` file can omit that ID for an annotated tag.
     pub peeled: Option<ObjectId>,
 }
 
@@ -47,10 +46,16 @@ mod convert {
 
     impl<'p> From<packed::Reference<'p>> for Reference {
         fn from(value: packed::Reference<'p>) -> Self {
+            value.into_reference(&mut Vec::new())
+        }
+    }
+
+    impl packed::Reference<'_> {
+        pub(crate) fn into_reference(self, name_buf: &mut Vec<u8>) -> Reference {
             Reference {
-                name: value.name.into(),
-                target: Target::Object(value.target()),
-                peeled: value
+                name: self.name.to_owned_with_buffer(name_buf),
+                target: Target::Object(self.target()),
+                peeled: self
                     .object
                     .map(|hex| ObjectId::from_hex(hex).expect("parser validation")),
             }

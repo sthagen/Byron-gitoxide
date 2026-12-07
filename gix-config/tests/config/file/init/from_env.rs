@@ -21,10 +21,15 @@ fn empty_without_relevant_environment() -> TestResult {
 
 #[test]
 #[serial]
-fn empty_with_zero_count() -> TestResult {
-    let _environment = gix_testtools::isolate_git_environment()?.set("GIT_CONFIG_COUNT", "0");
-    let config = File::from_env(Default::default())?;
-    assert!(config.is_none());
+fn ignore_pairs_with_zero_or_empty_count() -> TestResult {
+    let _environment = gix_testtools::isolate_git_environment()?
+        .set("GIT_CONFIG_KEY_0", "core.key")
+        .set("GIT_CONFIG_VALUE_0", "value");
+    for count in ["0", ""] {
+        let _count = gix_testtools::Env::new().set("GIT_CONFIG_COUNT", count);
+        let config = File::from_env(Default::default())?;
+        assert!(config.is_none(), "count {count:?} ignores environment pairs");
+    }
     Ok(())
 }
 
@@ -126,7 +131,7 @@ fn follow_include_paths() -> TestResult {
         .set("GIT_CONFIG_COUNT", "4")
         .set("GIT_CONFIG_KEY_0", "core.key")
         .set("GIT_CONFIG_VALUE_0", "value")
-        .set("GIT_CONFIG_KEY_1", "include.path")
+        .set("GIT_CONFIG_KEY_1", "INCLUDE.PATH")
         .set("GIT_CONFIG_VALUE_1", escape_backslashes(a_path))
         .set("GIT_CONFIG_KEY_2", "other.path")
         .set("GIT_CONFIG_VALUE_2", escape_backslashes(&b_path))

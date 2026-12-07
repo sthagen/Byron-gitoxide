@@ -26,6 +26,229 @@ use crate::{
 mod collisions;
 
 #[test]
+fn reflog_messages_preserve_bytes() -> Result {
+    let (_keep, store) = empty_store()?;
+    for (index, message) in [b"".as_slice(), b"plain text", b"raw \xff\xfe bytes"]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("refs/heads/message-{index}");
+        store
+            .transaction()
+            .prepare(
+                [RefEdit::update(
+                    name.as_str().try_into()?,
+                    ObjectId::empty_tree(crate::fixture_hash_kind()),
+                    PreviousValue::MustNotExist,
+                    message,
+                )],
+                Fail::Immediately,
+                Fail::Immediately,
+            )?
+            .commit(committer().to_ref(&mut TimeBuf::default()))?;
+
+        let lines = reflog_lines(&store, &name)?;
+        assert_eq!(lines.len(), 1, "each update writes one reflog entry");
+        assert_eq!(
+            lines[0].message, message,
+            "writing does not perform a lossy UTF-8 conversion"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn shared_reflogs_can_be_appended_by_another_owner() -> TestResult {
+    use std::{
+        fs,
+        os::unix::{fs::MetadataExt, fs::PermissionsExt, process::CommandExt},
+        process::Command,
+    };
+
+    const CHILD_FIXTURE: &str = "GIX_TEST_SHARED_REF_CHILD";
+    const SECOND_USER_ID: u32 = 65534;
+    if let Some(path) = std::env::var_os(CHILD_FIXTURE) {
+        let path = std::path::PathBuf::from(path);
+        let log_path = path.join(".git/logs/HEAD");
+        let metadata = fs::metadata(&log_path)?;
+        assert_eq!(metadata.uid(), 0, "the first user still owns the reflog");
+        assert_eq!(
+            metadata.gid(),
+            SECOND_USER_ID,
+            "the second user can write via the group"
+        );
+        assert_eq!(
+            metadata.mode() & 0o777,
+            0o664,
+            "the reflog has a different mode from the policy"
+        );
+        let err = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o660))
+            .expect_err("the second user can append but cannot chmod this reflog");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // The trust exception is local to this command and this disposable ownership test.
+        gix_testtools::git(
+            &path,
+            "-c safe.directory='*' -c core.sharedRepository=0660 reset --soft HEAD~",
+        )?;
+        let commit_id = ObjectId::from_hex(
+            gix_testtools::git(&path, "-c safe.directory='*' rev-parse 'HEAD@{1}'")?
+                .trim()
+                .as_bytes(),
+        )?;
+        let mut store = gix_ref::file::Store::at(path.join(".git"), crate::fixture_hash_kind());
+        store.shared_repository_permissions = gix_fs::SharedPermissions::Explicit(0o660);
+        let before = reflog_lines(&store, "HEAD")?.len();
+        store
+            .transaction()
+            .prepare(
+                [RefEdit::update(
+                    "HEAD".try_into()?,
+                    commit_id,
+                    PreviousValue::MustExist,
+                    "gix update",
+                )],
+                Fail::Immediately,
+                Fail::Immediately,
+            )?
+            .commit(committer().to_ref(&mut TimeBuf::default()))?;
+        assert_eq!(
+            reflog_lines(&store, "HEAD")?.len(),
+            before + 1,
+            "gix appends to the other user's reflog just as Git does"
+        );
+        let metadata = fs::metadata(log_path)?;
+        assert_eq!(metadata.uid(), 0, "appending preserves ownership");
+        assert_eq!(
+            metadata.mode() & 0o777,
+            0o664,
+            "appending succeeds without changing the mode"
+        );
+        return Ok(());
+    }
+
+    let dir = gix_testtools::tempfile::TempDir::new()?;
+    if fs::metadata(dir.path())?.uid() != 0 {
+        eprintln!("skipping second-owner scenario: creating another UID requires root");
+        return Ok(());
+    }
+    drop(dir);
+    let dir = gix_testtools::scripted_fixture_writable("make_shared_ref_repository.sh")?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o777))?;
+    // Copying recreates directories without their shared modes; allow the second user to create ref locks.
+    for name in [".git", ".git/refs/heads"] {
+        fs::set_permissions(dir.path().join(name), fs::Permissions::from_mode(0o2777))?;
+    }
+    for name in ["HEAD", "refs/heads/main"] {
+        let path = dir.path().join(".git/logs").join(name);
+        std::os::unix::fs::chown(&path, None, Some(SECOND_USER_ID))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o664))?;
+    }
+    let thread = std::thread::current();
+    let output = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            thread.name().expect("libtest names its test threads"),
+            "--nocapture",
+        ])
+        .env(CHILD_FIXTURE, dir.path())
+        .current_dir(dir.path())
+        .uid(SECOND_USER_ID)
+        .gid(SECOND_USER_ID)
+        .output();
+    let output = match output {
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!("skipping second-owner scenario: changing UID is unavailable: {err}");
+            return Ok(());
+        }
+        output => output?,
+    };
+    assert!(
+        output.status.success(),
+        "the second user can update shared references: {}\n{}",
+        output.stdout.as_bstr(),
+        output.stderr.as_bstr()
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn shared_permissions_cover_refs_reflogs_and_packed_refs() -> TestResult {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let (_keep, mut store) = empty_store()?;
+    store.shared_repository_permissions = gix_fs::SharedPermissions::Explicit(0o640);
+    let commit_id = ObjectId::empty_blob(crate::fixture_hash_kind());
+    store
+        .transaction()
+        .packed_refs(PackedRefs::DeletionsAndNonSymbolicUpdates(Box::new(EmptyCommit)))
+        .prepare(
+            ["HEAD", "refs/heads/nested/topic", "refs/heads/keep"]
+                .into_iter()
+                .map(|name| {
+                    RefEdit::update(
+                        name.try_into().expect("valid test reference name"),
+                        commit_id,
+                        PreviousValue::MustNotExist,
+                        "initial",
+                    )
+                }),
+            Fail::Immediately,
+            Fail::Immediately,
+        )?
+        .commit(committer().to_ref(&mut TimeBuf::default()))?;
+    for name in [
+        "HEAD",
+        "refs/heads/nested/topic",
+        "logs/HEAD",
+        "logs/refs/heads/nested/topic",
+        "packed-refs",
+    ] {
+        assert_eq!(
+            fs::metadata(store.git_dir().join(name))?.permissions().mode() & 0o777,
+            0o640,
+            "{name} honors the shared permission policy"
+        );
+    }
+    for name in ["refs/heads/nested", "logs/refs/heads/nested"] {
+        assert_eq!(
+            fs::metadata(store.git_dir().join(name))?.permissions().mode() & 0o777,
+            0o750,
+            "new reference and reflog directories provide search access"
+        );
+    }
+
+    store.shared_repository_permissions = gix_fs::SharedPermissions::Explicit(0o660);
+    let next_commit_id = ObjectId::empty_tree(crate::fixture_hash_kind());
+    store
+        .transaction()
+        .prepare(
+            [
+                RefEdit::update("HEAD".try_into()?, next_commit_id, PreviousValue::MustExist, "update"),
+                RefEdit::delete("refs/heads/keep".try_into()?, PreviousValue::MustExist),
+            ],
+            Fail::Immediately,
+            Fail::Immediately,
+        )?
+        .commit(committer().to_ref(&mut TimeBuf::default()))?;
+    for name in ["HEAD", "logs/HEAD", "packed-refs"] {
+        assert_eq!(
+            fs::metadata(store.git_dir().join(name))?.permissions().mode() & 0o777,
+            0o660,
+            "updates to {name} honor the current policy, including existing packed buffers"
+        );
+    }
+    assert_eq!(
+        reflog_lines(&store, "HEAD")?.len(),
+        2,
+        "permission changes preserve existing reflog entries"
+    );
+    Ok(())
+}
+
+#[test]
 fn intermediate_directories_are_removed_on_rollback() -> TestResult {
     for explicit_rollback in [false, true] {
         let (dir, store) = empty_store()?;
@@ -50,8 +273,67 @@ fn intermediate_directories_are_removed_on_rollback() -> TestResult {
 
         assert!(!dir.path().join("refs/heads").exists());
         assert!(
-            !dir.path().join("refs").exists(),
-            "we go all in right now and also remove the refs directory. 'git' might not do that, but it's not a problem either"
+            dir.path().join("refs").is_dir(),
+            "rollback preserves the refs root required for repository discovery"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn rollback_preserves_resolved_reference_roots() -> TestResult {
+    for (name, namespace, root) in [
+        ("HEAD", None, ""),
+        ("refs/heads/a/b/ref", None, "refs"),
+        ("main-worktree/refs/bisect/bad", None, "refs"),
+        ("worktrees/other/refs/bisect/bad", None, "worktrees/other/refs"),
+        ("worktrees/other/HEAD", None, "worktrees/other"),
+        ("worktrees/refs/HEAD", None, "worktrees/refs"),
+        ("worktrees/refs/refs/bisect/bad", None, "worktrees/refs/refs"),
+        ("HEAD", Some("foo/bar"), "refs"),
+        ("refs/heads/a/b/ref", Some("foo/bar"), "refs"),
+    ] {
+        let (dir, mut store) = empty_store()?;
+        store.namespace = namespace.map(gix_ref::namespace::expand).transpose()?;
+        store
+            .transaction()
+            .prepare([create_at(name)], Fail::Immediately, Fail::Immediately)?
+            .rollback();
+        let root = dir.path().join(root);
+        assert!(
+            root.is_dir(),
+            "{name} in {namespace:?}: the resolved root survives rollback"
+        );
+        assert_eq!(
+            std::fs::read_dir(root)?.count(),
+            0,
+            "{name} in {namespace:?}: locks and empty descendants are removed"
+        );
+    }
+    for name in ["refs/heads/a/b/ref", "refs/bisect/bad"] {
+        let dir = gix_testtools::tempfile::TempDir::new()?;
+        let git_dir = dir.path().join("worktree");
+        let common_dir = dir.path().join("common");
+        let store =
+            gix_ref::file::Store::for_linked_worktree(git_dir.clone(), common_dir.clone(), crate::fixture_hash_kind());
+        store
+            .transaction()
+            .prepare([create_at(name)], Fail::Immediately, Fail::Immediately)?
+            .rollback();
+        let root = if name.starts_with("refs/heads/") {
+            common_dir
+        } else {
+            git_dir
+        }
+        .join("refs");
+        assert!(
+            root.is_dir(),
+            "{name}: linked-worktree routing preserves the correct refs root"
+        );
+        assert_eq!(
+            std::fs::read_dir(root)?.count(),
+            0,
+            "{name}: empty descendants are removed"
         );
     }
     Ok(())
@@ -472,6 +754,31 @@ fn cancellation_after_preparation_leaves_no_change() -> TestResult {
 
     drop(tx);
     assert_eq!(std::fs::read_dir(dir.path())?.count(), 0, "everything vanished");
+    Ok(())
+}
+
+#[test]
+fn symbolic_reference_preserves_target_bytes() -> TestResult {
+    let (_keep, store) = empty_store()?;
+    let referent = b"refs/remotes/team/\xff/main".as_bstr();
+    store
+        .transaction()
+        .prepare(
+            [RefEdit::update(
+                "HEAD".try_into()?,
+                Target::Symbolic(referent.try_into()?),
+                PreviousValue::MustNotExist,
+                "",
+            )],
+            Fail::Immediately,
+            Fail::Immediately,
+        )?
+        .commit(committer().to_ref(&mut TimeBuf::default()))?;
+    assert_eq!(
+        std::fs::read(store.git_dir().join("HEAD"))?,
+        b"ref: refs/remotes/team/\xff/main\n",
+        "the loose symbolic reference stores the exact target bytes"
+    );
     Ok(())
 }
 
@@ -909,6 +1216,58 @@ fn packed_refs_are_looked_up_when_checking_existing_values() -> TestResult {
 #[test]
 fn packed_refs_creation_with_tag_loop_are_not_handled_and_cannot_exist_due_to_object_hashes() {
     // Tag loops cannot exist as you cannot create them thanks to hashing.
+}
+
+#[test]
+fn packing_the_last_loose_reference_preserves_refs_directory_like_git() -> TestResult {
+    for (case, name) in [("flat", "refs/topic"), ("nested", "refs/heads/a/b/topic")] {
+        let fixture = crate::scripted_fixture_writable("keep_refs_directory.sh")?;
+        let git_dir = fixture.path().join(format!("pack-{case}/.git"));
+        let expected_git_dir = fixture.path().join(format!("git-pack-{case}/.git"));
+        assert!(
+            expected_git_dir.join("refs").is_dir(),
+            "{case}: Git preserves the refs root"
+        );
+        let mut store = gix_ref::file::Store::at(git_dir.clone(), crate::fixture_hash_kind());
+        store.write_reflog = WriteReflog::Disable;
+        let reference = store.find(name)?;
+        store
+            .transaction()
+            .packed_refs(PackedRefs::DeletionsAndNonSymbolicUpdatesRemoveLooseSourceReference(
+                Box::new(crate::file::odb_at(git_dir.join("objects"))?),
+            ))
+            .prepare(
+                [RefEdit::update(
+                    reference.name,
+                    reference.target,
+                    PreviousValue::MustExist,
+                    "",
+                )],
+                Fail::Immediately,
+                Fail::Immediately,
+            )?
+            .commit(None)?;
+        assert!(
+            store.try_find_loose(name)?.is_none(),
+            "{case}: the loose source was pruned"
+        );
+        assert_eq!(
+            std::fs::read(store.packed_refs_path())?,
+            std::fs::read(expected_git_dir.join("packed-refs"))?,
+            "{case}: packed references agree with Git"
+        );
+        assert!(
+            git_dir.join("refs").is_dir(),
+            "{case}: packing must preserve the refs root"
+        );
+        assert_eq!(
+            std::fs::read_dir(git_dir.join("refs"))?.count(),
+            0,
+            "{case}: no reference, lock, or empty descendant directories remain"
+        );
+        gix_discover::is_git(&git_dir)?;
+    }
+    Ok(())
 }
 
 #[test]

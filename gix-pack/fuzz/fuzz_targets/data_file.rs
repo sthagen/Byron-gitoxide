@@ -1,30 +1,33 @@
 #![no_main]
 
 use gix_error::Result;
-use gix_utils::progress;
 use gix_pack::{cache, data};
-use gix_pack_fuzz::{interrupt_flag, virtual_path};
+use gix_pack_fuzz::virtual_path;
+use gix_utils::progress;
 use libfuzzer_sys::fuzz_target;
 use std::hint::black_box;
 
-const ALLOC_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+// `try_reserve()` prevents capacity overflows, not the fuzzer's out-of-memory detection.
+const LIMITS: data::DecodeLimits = data::DecodeLimits {
+    max_entry_bytes: Some(1024 * 1024),
+    max_decode_workspace_bytes: Some(3 * 1024 * 1024),
+};
 
 fn fuzz(input: &[u8]) -> Result<()> {
     let pack = match data::File::from_data(input, virtual_path(".pack"), gix_hash::Kind::Sha1) {
-        Ok(pack) => pack,
+        Ok(pack) => pack.with_decode_limits(LIMITS),
         Err(err) => {
             _ = black_box(err);
             return Ok(());
         }
-    }
-    .with_alloc_limit_bytes(Some(ALLOC_LIMIT_BYTES));
+    };
 
     _ = black_box(pack.version());
     _ = black_box(pack.path());
     _ = black_box(pack.num_objects());
     _ = black_box(pack.object_hash());
     _ = black_box(pack.checksum());
-    _ = black_box(pack.verify_checksum(&mut progress::Discard, &interrupt_flag()));
+    _ = black_box(pack.verify_checksum(&mut progress::Discard, &|| false));
 
     for offset in interesting_offsets(input) {
         let entry = match pack.entry(offset) {

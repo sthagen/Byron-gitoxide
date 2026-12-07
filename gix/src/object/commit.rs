@@ -25,6 +25,11 @@ impl Commit<'_> {
 }
 
 impl<'repo> Commit<'repo> {
+    /// Return the owning repository.
+    pub fn repo(&self) -> &'repo crate::Repository {
+        self.repo
+    }
+
     /// Turn this objects id into a shortened id with a length in hex as configured by `core.abbrev`.
     ///
     /// # Examples
@@ -38,7 +43,7 @@ impl<'repo> Commit<'repo> {
     /// let short_id = commit.short_id()?;
     ///
     /// assert_eq!(short_id.cmp_oid(&commit.id), Ordering::Equal);
-    /// assert_eq!(short_id.to_string(), "3189cd3");
+    /// assert_eq!(short_id.to_string(), &commit.id.to_string()[..7]);
     /// # Ok(()) }
     /// ```
     pub fn short_id(&self) -> Result<gix_hash::Prefix> {
@@ -169,7 +174,7 @@ impl<'repo> Commit<'repo> {
     }
 
     /// Obtain a platform for traversing ancestors of this commit.
-    pub fn ancestors(&self) -> crate::revision::walk::Platform<'repo> {
+    pub fn ancestors(&self) -> crate::revision::walk::Platform<'repo, 'repo> {
         self.id().ancestors()
     }
 
